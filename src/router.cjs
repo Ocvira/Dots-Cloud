@@ -10,8 +10,11 @@ module.exports = async (context, req, res) => {
 	let {config, runtime, store, telegram, twitch, disk} = context,
 		url = req.path,
 		method = req.method,
-		publicRoot = path.join(runtime.root, 'public'),
-		home = path.resolve(runtime.root, '../content/home'),
+		home = path.join(runtime.root, 'content/home'),
+		privateWeb = path.join(runtime.root, 'web'),
+		installedLayout = fs.existsSync(privateWeb),
+		publicRoot = path.resolve(runtime.root, installedLayout ? '../public' : 'public'),
+		panelRoot = installedLayout ? privateWeb : publicRoot,
 		cli = commands.authorized(context, req),
 		auth = load('./auth.cjs'),
 		firstSignIn = url === '/auth/google/setup' && method === 'POST' && !config.google && !config.server.origin;
@@ -25,7 +28,7 @@ module.exports = async (context, req, res) => {
 	}
 	if (method === 'GET' || method === 'HEAD') {
 		if (url === '/') {
-			let root = fs.existsSync(path.join(home, 'index.html')) ? home : publicRoot;
+			let root = installedLayout || !fs.existsSync(path.join(home, 'index.html')) ? publicRoot : home;
 
 			return res.sendFile('index.html', {root});
 		}
@@ -42,13 +45,13 @@ module.exports = async (context, req, res) => {
 	}
 	if (!config.google && method === 'GET') {
 		if (url === '/panel') {
-			return res.sendFile('setup.html', {root: publicRoot});
+			return res.sendFile('setup.html', {root: panelRoot});
 		}
 		if (url === '/api/setup') {
 			return res.json({callback_url: config.server.origin ? auth.callbackUrl(config.server.origin) : null});
 		}
 		if (['/panel-assets/setup.mjs', '/panel-assets/style.css', '/panel-assets/ui.mjs'].includes(url)) {
-			return res.sendFile(url.slice(1), {root: publicRoot});
+			return res.sendFile(url.slice(1), {root: panelRoot});
 		}
 	}
 	let owner = cli ? undefined : await auth.session(context, req);
@@ -61,10 +64,10 @@ module.exports = async (context, req, res) => {
 	}
 	if (method === 'GET') {
 		if (url === '/panel') {
-			return res.sendFile(path.join(publicRoot, 'panel.html'));
+			return res.sendFile('panel.html', {root: panelRoot});
 		}
 		if (url.startsWith('/panel-assets/')) {
-			return res.sendFile(url.slice(1), {root: publicRoot});
+			return res.sendFile(url.slice(1), {root: panelRoot});
 		}
 		if (url === '/api/me') {
 			return res.json(owner);
@@ -111,7 +114,7 @@ module.exports = async (context, req, res) => {
 		}
 		if (url === '/auth/twitch/callback') {
 			await twitch.complete(req.query, owner.sub);
-			return res.redirect('/panel#settings');
+			return res.redirect('/panel#twitch');
 		}
 	}
 	if (url === '/api/stream/start' && method === 'POST') {

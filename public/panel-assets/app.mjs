@@ -2,10 +2,23 @@ import * as UI from './ui.mjs';
 import * as Settings from './settings.mjs';
 import * as Stream from './stream.mjs';
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 50,
+	VIEW_LABELS = {
+		home: 'panel_home',
+		twitch: 'service_twitch',
+		telegram: 'service_telegram',
+		mcp: 'panel_mcp',
+		console: 'panel_console',
+		settings: 'panel_settings'
+	},
+	STATUS_VIEWS = ['twitch', 'telegram', 'mcp', 'settings'];
+
 let offset = 0,
 	total = 0,
-	checking = false;
+	statusRequest,
+	el_menu = document.querySelector('#panel-menu'),
+	el_refresh = document.querySelector('#refresh'),
+	el_statuses = new Map(Array.from(document.querySelectorAll('[data-status]'), el_slot => [el_slot.dataset.status, el_slot]));
 
 for (let el_node of document.querySelectorAll('[data-key]')) {
 	el_node.textContent = UI.text(el_node.dataset.key);
@@ -39,18 +52,30 @@ function statusCard(name, value, detail = []) {
 	return el_card;
 }
 
+function replaceStatus(name, value, detail) {
+	let el_slot = el_statuses.get(name),
+		el_card = statusCard(name, value, detail);
+
+	el_card.open = el_slot.querySelector('details')?.open ?? false;
+	el_slot.replaceChildren(el_card);
+}
+
 async function refreshStatus(check = false) {
-	if (checking) {
-		return;
-	}
-	checking = true;
-	try {
-		if (check) {
-			document.querySelector('#status-cards').replaceChildren(...['tunnel', 'telegram', 'slack', 'ydisk', 'twitch', 'files'].map(name => statusCard(name, {state: 'checking'})));
+	if (statusRequest) {
+		if (!check) {
+			return;
 		}
-		let status = await UI.request('/api/status' + (check ? '?check=true' : '')),
-			el_cards = document.querySelector('#status-cards'),
-			opened = [...el_cards.querySelectorAll('details')].map(el_card => el_card.open),
+		await statusRequest;
+	}
+	if (check) {
+		for (let name of el_statuses.keys()) {
+			replaceStatus(name, {state: 'checking'});
+		}
+	}
+
+	statusRequest = UI.request('/api/status' + (check ? '?check=true' : ''));
+	try {
+		let status = await statusRequest,
 			listener = status.listener,
 			telegram = status.services.telegram,
 			phase = !telegram.configured ? 'not_configured' : !listener.running ? 'stopped' : listener.error ? 'error' : listener.phase || 'unknown';
@@ -58,22 +83,18 @@ async function refreshStatus(check = false) {
 		if (listener.running && (phase === 'polling' || phase === 'processing') && Date.now() - Date.parse(listener.at) > (phase === 'polling' ? 45000 : 120000)) {
 			phase = 'unknown';
 		}
-		el_cards.replaceChildren(
-			statusCard('tunnel', {
-				state: status.tunnel.ready ? 'tunnel_ready' : status.tunnel.running ? 'unavailable' : 'stopped',
-				error: status.tunnel.error
-			}, status.tunnel.http_status ? ['HTTP ' + status.tunnel.http_status] : []),
-			statusCard('telegram', {
-				...telegram,
-				state: phase,
-				error: listener.error || telegram.error
-			}, [UI.text('panel_access') + ': ' + UI.text('status_' + telegram.state)]),
-			statusCard('slack', status.services.slack),
-			statusCard('ydisk', status.services.ydisk),
-			statusCard('twitch', status.services.twitch),
-			statusCard('files', status.services.files)
-		);
-		[...el_cards.children].forEach((el_card, index) => el_card.open = opened[index] || false);
+		replaceStatus('tunnel', {
+			state: status.tunnel.ready ? 'tunnel_ready' : status.tunnel.running ? 'unavailable' : 'stopped',
+			error: status.tunnel.error
+		}, status.tunnel.http_status ? ['HTTP ' + status.tunnel.http_status] : []);
+		replaceStatus('telegram', {
+			...telegram,
+			state: phase,
+			error: listener.error || telegram.error
+		}, [UI.text('panel_access') + ': ' + UI.text('status_' + telegram.state)]);
+		for (let name of ['slack', 'ydisk', 'twitch', 'files']) {
+			replaceStatus(name, status.services[name]);
+		}
 		try {
 			Stream.render(status.stream);
 		} catch (error) {
@@ -81,13 +102,12 @@ async function refreshStatus(check = false) {
 			console.error(error);
 		}
 	} catch (error) {
-		document.querySelector('#status-cards').replaceChildren(...['tunnel', 'telegram', 'slack', 'ydisk', 'twitch', 'files'].map(name => statusCard(name, {
-			state: 'unknown',
-			error: error.message
-		})));
+		for (let name of el_statuses.keys()) {
+			replaceStatus(name, {state: 'unknown', error: error.message});
+		}
 		throw error;
 	} finally {
-		checking = false;
+		statusRequest = undefined;
 	}
 }
 
@@ -180,6 +200,7 @@ async function refreshTools() {
 			el_schema = UI.element('details', undefined, 'parameters');
 
 		el_enabled.type = 'checkbox';
+		el_enabled.setAttribute('role', 'switch');
 		el_enabled.checked = tool.enabled;
 		el_label.append(el_enabled, UI.text('panel_enabled'));
 		el_label.addEventListener('click', event => event.stopPropagation());
@@ -221,10 +242,19 @@ async function refreshTools() {
 	}
 }
 
-async function showView() {
-	let view = ['state', 'tools', 'settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'state',
-		el_refresh = document.querySelector('#refresh');
+function currentView() {
+	let view = location.hash.slice(1);
 
+	if (view === 'tools') {
+		return 'mcp';
+	}
+	return Object.hasOwn(VIEW_LABELS, view) ? view : 'home';
+}
+
+async function showView() {
+	let view = currentView();
+
+	el_menu.hidden = view === 'home';
 	for (let el_link of document.querySelectorAll('[data-view]')) {
 		el_link.classList.toggle('active', el_link.dataset.view === view);
 		if (el_link.dataset.view === view) {
@@ -236,26 +266,35 @@ async function showView() {
 	for (let el_section of document.querySelectorAll('.view')) {
 		el_section.hidden = el_section.id !== view;
 	}
-	document.querySelector('#heading').textContent = UI.text('panel_' + view);
-	el_refresh.hidden = view === 'settings';
-	el_refresh.textContent = UI.text(view === 'state' ? 'panel_check_access' : 'refresh');
-	if (view === 'settings') {
-		await Settings.render();
-	} else if (view === 'tools') {
-		await refreshTools();
-	} else {
-		await Promise.all([refreshStatus(true), refreshReports()]);
+	document.querySelector('#panel-heading').hidden = view === 'home';
+	document.querySelector('#heading').textContent = UI.text(VIEW_LABELS[view]);
+	el_refresh.hidden = !['mcp', 'settings'].includes(view);
+	el_refresh.textContent = UI.text(view === 'settings' ? 'panel_check_access' : 'refresh');
+	switch (view) {
+		case 'twitch':
+		case 'telegram':
+			await Promise.all([refreshStatus(), Settings.render(view)]);
+			break;
+		case 'mcp':
+			await Promise.all([refreshStatus(), Settings.render('tunnel'), refreshTools()]);
+			break;
+		case 'console':
+			await refreshReports();
+			break;
+		case 'settings':
+			await Promise.all([refreshStatus(), Settings.render()]);
+			break;
 	}
 }
 
 window.addEventListener('hashchange', () => UI.run(showView));
-document.querySelector('#refresh').addEventListener('click', event => UI.run(async () => {
-	if (location.hash === '#tools') {
-		await refreshTools();
-	} else {
-		await Promise.all([refreshStatus(true), refreshReports()]);
+el_refresh.addEventListener('click', () => UI.run(async () => {
+	if (currentView() === 'mcp') {
+		await Promise.all([refreshStatus(), refreshTools()]);
+	} else if (currentView() === 'settings') {
+		await refreshStatus(true);
 	}
-}, event.currentTarget));
+}, el_refresh));
 document.querySelector('#close-report').addEventListener('click', () => document.querySelector('#report-detail').close());
 document.querySelector('#log-filter').elements.namedItem('day').value = new Date().toISOString().slice(0, 10);
 document.querySelector('#log-filter').addEventListener('submit', async event => {
@@ -274,10 +313,14 @@ for (let [id, step] of [['newer', -PAGE_SIZE], ['older', PAGE_SIZE]]) {
 await UI.run(showView);
 
 async function poll() {
-	if (!document.hidden && !['#tools', '#settings'].includes(location.hash)) {
+	if (!document.hidden) {
 		await UI.run(async () => {
-			await refreshStatus();
-			if (!offset && !document.querySelector('#log-scroll').scrollTop && !document.querySelector('#report-detail').open) {
+			let view = currentView();
+
+			if (STATUS_VIEWS.includes(view)) {
+				await refreshStatus();
+			}
+			if (view === 'console' && !offset && !document.querySelector('#log-scroll').scrollTop && !document.querySelector('#report-detail').open) {
 				await refreshReports();
 			}
 		});

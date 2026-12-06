@@ -1,7 +1,7 @@
 import * as UI from './ui.mjs';
 
 let settings,
-	active = 'tunnel';
+	active = 'slack';
 
 function parameters(el_parent, label = 'panel_parameters', open = false) {
 	let el_details = UI.element('details', undefined, 'parameters');
@@ -64,7 +64,7 @@ async function telegram(el_card) {
 		options = [{id: '', name: UI.text('panel_none')}, ...catalog.available],
 		el_fields = UI.element('div', undefined, 'fields');
 
-	UI.field(el_form, 'enabled', settings.telegram?.enabled, 'checkbox', 'panel_receive_enabled');
+	UI.field(el_form, 'enabled', settings.telegram?.enabled, 'checkbox', 'panel_receive_enabled').setAttribute('role', 'switch');
 	UI.select(el_fields, 'personal_chat_id', settings.telegram?.personal_chat_id, options);
 	UI.select(el_fields, 'system_chat_id', settings.telegram?.system_chat_id, options);
 	el_form.append(el_fields, UI.element('h3', UI.text('panel_selected_chats')));
@@ -214,15 +214,11 @@ async function control(command) {
 	UI.notice(UI.text('task_control', {command}));
 }
 
-async function show(name) {
-	active = name;
-	for (let el_tab of document.querySelectorAll('#settings-tabs button')) {
-		el_tab.setAttribute('aria-selected', String(el_tab.dataset.service === name));
-	}
+async function renderCard(name, el_parent) {
 	let el_card = UI.element('section', undefined, 'card settings-card');
 
 	el_card.append(UI.element('h2', UI.text(name === 'system' ? 'panel_advanced' : name === 'backup' ? 'panel_configuration' : 'service_' + name)));
-	document.querySelector('#settings-content').replaceChildren(el_card);
+	el_parent.replaceChildren(el_card);
 	if (name === 'telegram') {
 		await telegram(el_card);
 	} else if (name === 'slack') {
@@ -238,7 +234,7 @@ async function show(name) {
 	} else if (name === 'tunnel') {
 		let {el_form, el_actions} = form(name, el_card);
 
-		UI.field(el_form, 'enabled', settings.tunnel.enabled, 'checkbox');
+		UI.field(el_form, 'enabled', settings.tunnel.enabled, 'checkbox').setAttribute('role', 'switch');
 		fields(el_form, name, ['CONTROL_PLANE_TUNNEL_ID', 'CONTROL_PLANE_API_KEY']);
 		fields(parameters(el_form), name, ['binary', 'MCP_SERVER_URL', 'HEALTH_LISTEN_ADDR']);
 		el_actions.append(UI.button('panel_reboot_tunnel', () => control('tunnel:reboot')));
@@ -266,12 +262,28 @@ async function show(name) {
 	}
 }
 
-export async function render() {
+async function show(name) {
+	active = name;
+	for (let el_tab of document.querySelectorAll('#settings-tabs button')) {
+		el_tab.setAttribute('aria-selected', String(el_tab.dataset.service === name));
+	}
+	for (let el_status of document.querySelectorAll('[data-settings-status]')) {
+		el_status.hidden = el_status.dataset.settingsStatus !== name;
+	}
+	await renderCard(name, document.querySelector('#settings-content'));
+}
+
+export async function render(service) {
 	settings = await UI.request('/api/settings');
+	if (service) {
+		await renderCard(service, document.querySelector('#' + service + '-settings'));
+		return;
+	}
+
 	let el_tabs = document.querySelector('#settings-tabs');
 
 	el_tabs.replaceChildren();
-	for (let name of ['tunnel', 'telegram', 'slack', 'yandex', 'twitch', 'files', 'system', 'backup']) {
+	for (let name of ['slack', 'yandex', 'files', 'system', 'backup']) {
 		let label = ['system', 'files', 'backup'].includes(name) ? 'tab_' + name : 'service_' + name,
 			el_button = UI.button(label, () => show(name));
 

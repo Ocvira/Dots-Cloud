@@ -1,4 +1,7 @@
 {
+	"ffmpeg": {
+		"sha256": "e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99"
+	},
 	"model": {
 		"path": "speech/models/parakeet-tdt-v3-int8",
 		"source": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/",

@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Dots — Cloud</title>
+	<link rel="icon" href="/assets/favicon.ico">
+	<link rel="stylesheet" href="/panel-assets/style.css">
+</head>
+<body class="panel-shell">
+<svg class="panel-icons" aria-hidden="true">
+	<symbol id="icon-home" viewBox="0 0 24 24">
+		<path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm6 11v-7h6v7"/>
+	</symbol>
+	<symbol id="icon-twitch" viewBox="0 0 24 24">
+		<rect x="3" y="5" width="18" height="13" rx="2"/>
+		<path d="M8 21h8m-4-3v3"/>
+	</symbol>
+	<symbol id="icon-telegram" viewBox="0 0 24 24">
+		<path d="m22 2-7 20-4-9-9-4Zm0 0L11 13"/>
+	</symbol>
+	<symbol id="icon-mcp" viewBox="0 0 24 24">
+		<rect x="9" y="3" width="6" height="6" rx="1"/>
+		<rect x="3" y="15" width="6" height="6" rx="1"/>
+		<rect x="15" y="15" width="6" height="6" rx="1"/>
+		<path d="M12 9v3m-6 3v-3h12v3"/>
+	</symbol>
+	<symbol id="icon-console" viewBox="0 0 24 24">
+		<rect x="3" y="3" width="18" height="18" rx="2"/>
+		<path d="m7 8 4 4-4 4m7 0h3"/>
+	</symbol>
+	<symbol id="icon-settings" viewBox="0 0 24 24">
+		<path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/>
+	</symbol>
+</svg>
+<aside class="rail" id="panel-menu" data-label="panel_menu" hidden>
+	<nav data-label="panel_sections">
+		<a href="#home" data-view="home" data-label="panel_home">
+			<svg aria-hidden="true">
+				<use href="#icon-home"/>
+			</svg>
+		</a>
+		<a href="#twitch" data-view="twitch" data-label="service_twitch">
+			<svg aria-hidden="true">
+				<use href="#icon-twitch"/>
+			</svg>
+		</a>
+		<a href="#telegram" data-view="telegram" data-label="service_telegram">
+			<svg aria-hidden="true">
+				<use href="#icon-telegram"/>
+			</svg>
+		</a>
+		<a href="#mcp" data-view="mcp" data-label="panel_mcp">
+			<svg aria-hidden="true">
+				<use href="#icon-mcp"/>
+			</svg>
+		</a>
+	</nav>
+	<div class="rail-footer">
+		<nav data-label="panel_administration">
+			<a href="#console" data-view="console" data-label="panel_console">
+				<svg aria-hidden="true">
+					<use href="#icon-console"/>
+				</svg>
+			</a>
+			<a href="#settings" data-view="settings" data-label="panel_settings">
+				<svg aria-hidden="true">
+					<use href="#icon-settings"/>
+				</svg>
+			</a>
+		</nav>
+		<div class="rail-session">
+			<a href="/" data-label="panel_site">
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path d="M20 16.6A5 5 0 0 0 18 7a6 6 0 0 0-11.5 1.8A4 4 0 0 0 6 17h12"/>
+				</svg>
+			</a>
+			<form action="/auth/logout" method="post">
+				<button type="submit" data-label="logout">
+					<svg viewBox="0 0 24 24" aria-hidden="true">
+						<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"/>
+					</svg>
+				</button>
+			</form>
+		</div>
+	</div>
+</aside>
+<main>
+	<header id="panel-heading" hidden>
+		<div><a class="eyebrow" href="#home">Dots / Cloud</a>
+			<h1 id="heading"></h1></div>
+		<button id="refresh" type="button" hidden></button>
+	</header>
+	<p id="notice" role="status" hidden></p>
+	<section id="home" class="view" aria-labelledby="cloud-wordmark">
+		<div class="panel-landing">
+			<div class="panel-brand">
+				<img class="panel-logo" src="/panel-assets/dots-cloud-logo.png" width="384" height="384" alt="">
+				<h1 id="cloud-wordmark">DOTS <span>CLOUD</span></h1>
+			</div>
+			<div class="home-navigation">
+				<nav class="home-sections" data-label="panel_sections">
+					<a href="#twitch">
+						<svg aria-hidden="true">
+							<use href="#icon-twitch"/>
+						</svg>
+						<span data-key="service_twitch"></span>
+					</a>
+					<a href="#telegram">
+						<svg aria-hidden="true">
+							<use href="#icon-telegram"/>
+						</svg>
+						<span data-key="service_telegram"></span>
+					</a>
+					<a href="#mcp">
+						<svg aria-hidden="true">
+							<use href="#icon-mcp"/>
+						</svg>
+						<span data-key="panel_mcp"></span>
+					</a>
+				</nav>
+				<nav class="home-utilities" data-label="panel_administration">
+					<a href="#console">
+						<svg aria-hidden="true">
+							<use href="#icon-console"/>
+						</svg>
+						<span data-key="panel_console"></span></a>
+					<a href="#settings">
+						<svg aria-hidden="true">
+							<use href="#icon-settings"/>
+						</svg>
+						<span data-key="panel_settings"></span></a>
+				</nav>
+			</div>
+		</div>
+	</section>
+	<section id="twitch" class="view" hidden>
+		<section class="card stream" aria-labelledby="stream-heading">
+			<div class="bar">
+				<h2 id="stream-heading" data-key="panel_stream"></h2>
+				<span id="stream-state" role="status"></span>
+			</div>
+			<form id="stream-form" class="filters">
+				<label class="grow"><span data-key="panel_stream_channel"></span>
+					<input type="text" name="channel" required></label>
+				<button type="submit" data-key="panel_stream_start"></button>
+				<button type="button" id="stream-restart" data-key="panel_stream_restart"></button>
+				<button type="button" id="stream-stop" data-key="panel_stream_stop"></button>
+			</form>
+			<p id="stream-note" class="muted" hidden></p>
+			<p id="stream-error" class="error-text" hidden></p>
+			<details id="stream-details" hidden>
+				<summary data-key="panel_stream_details"></summary>
+				<dl id="stream-parts"></dl>
+			</details>
+		</section>
+		<div class="service-status" data-status="twitch" aria-live="polite"></div>
+		<div id="twitch-settings"></div>
+	</section>
+	<section id="telegram" class="view" hidden>
+		<div class="service-status" data-status="telegram" aria-live="polite"></div>
+		<div id="telegram-settings"></div>
+	</section>
+	<section id="mcp" class="view" hidden>
+		<div class="service-status" data-status="tunnel" aria-live="polite"></div>
+		<div id="tunnel-settings"></div>
+		<h2 class="tools-heading" data-key="panel_tools"></h2>
+		<div id="tool-list"></div>
+	</section>
+	<section id="console" class="view" hidden>
+		<section class="card journal">
+			<div class="bar"><h2 data-key="panel_journal"></h2><a id="download-log" class="button quiet"
+																  data-key="panel_download_log"></a></div>
+			<form id="log-filter" class="filters">
+				<label><span data-key="panel_log_day"></span><input type="date" name="day" required></label>
+				<label><span data-key="panel_source"></span><select name="source">
+					<option value="" data-key="panel_all"></option>
+					<option>mcp</option>
+					<option>telegram</option>
+					<option>slack</option>
+					<option>twitch</option>
+					<option>stream</option>
+					<option>ydisk</option>
+					<option>files</option>
+					<option>tunnel</option>
+					<option>settings</option>
+					<option>notifications</option>
+					<option>cloud</option>
+				</select></label>
+				<label><span data-key="panel_level"></span><select name="level">
+					<option value="" data-key="panel_all"></option>
+					<option value="error" data-key="panel_errors"></option>
+					<option value="warning" data-key="panel_warnings"></option>
+					<option value="info" data-key="panel_events"></option>
+				</select></label>
+				<label class="grow"><span data-key="search"></span><input type="search" name="search"></label>
+				<button data-key="panel_show"></button>
+			</form>
+			<div id="log-scroll" class="log-scroll">
+				<table>
+					<thead>
+					<tr>
+						<th data-key="panel_time"></th>
+						<th data-key="panel_source"></th>
+						<th data-key="panel_operation"></th>
+						<th data-key="panel_result"></th>
+						<th data-key="panel_duration"></th>
+					</tr>
+					</thead>
+					<tbody id="reports"></tbody>
+				</table>
+			</div>
+			<div class="bar pagination"><span id="log-count"></span>
+				<div class="actions">
+					<button id="newer" data-key="panel_newer"></button>
+					<button id="older" data-key="panel_older"></button>
+				</div>
+			</div>
+		</section>
+	</section>
+	<section id="settings" class="view" hidden>
+		<div id="settings-tabs" class="tabs" role="tablist" data-label="panel_settings"></div>
+		<div class="service-status" data-status="slack" data-settings-status="slack" aria-live="polite" hidden></div>
+		<div class="service-status" data-status="ydisk" data-settings-status="yandex" aria-live="polite" hidden></div>
+		<div class="service-status" data-status="files" data-settings-status="files" aria-live="polite" hidden></div>
+		<div id="settings-content"></div>
+	</section>
+</main>
+<dialog id="report-detail">
+	<div class="bar"><h2 id="report-title"></h2>
+		<button id="close-report" data-key="panel_close"></button>
+	</div>
+	<div id="report-content"></div>
+</dialog>
+<script type="module" src="/panel-assets/app.mjs"></script>
+</body>
+</html>
