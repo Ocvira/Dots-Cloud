@@ -1,92 +1,100 @@
 const fs = require('node:fs'),
-	{DatabaseSync} = require('node:sqlite');
+	path = require('node:path'),
+	{randomUUID} = require('node:crypto'),
+	{failure} = require('./text.cjs');
 
-exports.Store = class Store {
-	constructor(file, readOnly = false) {
-		fs.statSync(file, {throwIfNoEntry: true});
-		this.db = new DatabaseSync(file, {readOnly, timeout: 1000});
+const application = fs.realpathSync(path.resolve(__dirname, '..')),
+	directory = path.basename(application) === 'app' ? path.dirname(application) : application,
+	data = path.join(directory, 'data'),
+	config = path.join(data, 'config.json'),
+	database = path.join(data, 'cloud.sqlite'),
+	logs = path.join(data, 'logs');
+
+exports.paths = {application, data, config, database, logs};
+
+function privateDirectory(directory, create) {
+	let entry = fs.lstatSync(directory, {throwIfNoEntry: false});
+
+	if (!entry && create) {
+		fs.mkdirSync(directory, {mode: 0o700});
+		return;
+	}
+	if (!entry) {
+		throw failure('config_missing', {path: config});
+	}
+	if (!entry.isDirectory() || (process.platform !== 'win32' && (entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0))) {
+		throw failure('private_directory', {path: directory});
+	}
+}
+
+function validatePort(port) {
+	if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+		throw failure('port_invalid', {path: config});
+	}
+}
+
+exports.prepareLogs = initialize => {
+	privateDirectory(data, initialize);
+	privateDirectory(logs, true);
+};
+
+function readConfig() {
+	let entry = fs.lstatSync(config, {throwIfNoEntry: false});
+
+	if (!entry) {
+		throw failure('config_missing', {path: config});
+	}
+	if (!entry.isFile()) {
+		throw failure('config_invalid', {path: config});
+	}
+	let contents = fs.readFileSync(config, 'utf8'),
+		settings;
+
+	try {
+		settings = JSON.parse(contents);
+	} catch (error) {
+		throw Object.assign(failure('config_invalid', {path: config}), {cause: error});
+	}
+	validatePort(settings?.port);
+	return settings;
+}
+
+exports.readPort = () => readConfig().port;
+
+exports.savePort = (port, initialize) => {
+	validatePort(port);
+	if (initialize && fs.lstatSync(config, {throwIfNoEntry: false})) {
+		throw failure('config_exists', {path: config});
 	}
 
-	close() {
-		this.db.close();
-	}
+	let settings = initialize ? {} : readConfig(),
+		temporary = path.join(data, '.config-' + randomUUID()),
+		file = fs.openSync(temporary, 'wx', 0o600);
 
-	transaction(action) {
-		this.db.exec('BEGIN IMMEDIATE');
-		try {
-			let result = action();
-
-			this.db.exec('COMMIT');
-			return result;
-		} catch (error) {
-			this.db.exec('ROLLBACK');
-			throw error;
+	try {
+		settings.port = port;
+		fs.writeFileSync(file, JSON.stringify(settings) + '\n');
+		if (initialize) {
+			fs.linkSync(temporary, config);
+		} else {
+			fs.renameSync(temporary, config);
 		}
+	} finally {
+		fs.closeSync(file);
+		fs.rmSync(temporary, {force: true});
+	}
+};
+
+exports.openDatabase = () => {
+	let entry = fs.lstatSync(database, {throwIfNoEntry: false});
+
+	if (!entry) {
+		fs.closeSync(fs.openSync(database, 'wx', 0o600));
+	} else if (!entry.isFile()) {
+		throw failure('database_invalid_file', {path: database});
 	}
 
-	config() {
-		return this.record('cloud', 'config');
-	}
+	let {DatabaseSync} = require('node:sqlite');
 
-	updateConfig(update) {
-		return this.transaction(() => {
-			let config = this.config();
-
-			update(config);
-			return this.write('cloud', 'config', config);
-		});
-	}
-
-	record(category, id) {
-		let row = this.db.prepare('SELECT value FROM state WHERE category = ? AND id = ?').get(category, id);
-
-		return row ? JSON.parse(row.value) : undefined;
-	}
-
-	write(category, id, value) {
-		this.db.prepare(`INSERT INTO state (category, id, value)
-                         VALUES (?, ?, ?) ON CONFLICT (category, id) DO
-        UPDATE SET value = excluded.value`).run(category, id, JSON.stringify(value));
-		return value;
-	}
-
-	get(category, id) {
-		if (category === 'setting') {
-			return this.config()[id];
-		}
-		if (category === 'twitch' && id === 'account') {
-			return this.config().twitch?.account;
-		}
-		return this.record(category, id);
-	}
-
-	put(category, id, value) {
-		if (category === 'setting' || category === 'twitch' && id === 'account') {
-			this.updateConfig(config => {
-				if (category === 'setting') {
-					config[id] = value;
-				} else {
-					config.twitch.account = value;
-				}
-			});
-			return value;
-		}
-		return this.write(category, id, value);
-	}
-
-	remove(category, id) {
-		if (category === 'twitch' && id === 'account') {
-			this.updateConfig(config => delete config.twitch.account);
-			return;
-		}
-		this.db.prepare('DELETE FROM state WHERE category = ? AND id = ?').run(category, id);
-	}
-
-	list(category) {
-		return this.db.prepare('SELECT id, value FROM state WHERE category = ?').all(category).map(row => ({id: row.id, ...JSON.parse(row.value)}));
-	}
-
-	deleteExpiredSessions() {
-		this.db.prepare("DELETE FROM state WHERE category = 'session' AND json_extract(value, '$.expires') <= ?").run(Date.now());
-	}
+	return new DatabaseSync(database);
 };

@@ -1,1389 +1,867 @@
 #!/usr/bin/env bash
 if [ -z "${BASH_VERSION:-}" ]; then
-    command -v bash >/dev/null 2>&1 || {
-        printf '%s\n' 'Install Bash to run the Dots Cloud setup.' >&2
-        exit 2
-    }
-    exec bash "$0" "$@"
+	exec bash "$0" "$@"
 fi
-set -euo pipefail
+set +o posix
+set -uo pipefail
+umask 077
 
-github_archive='https://github.com/Ocvira/Dots-Cloud/releases/latest/download/dots-cloud.tar.gz'
-service_name='dots-cloud.service'
-unit_path=/etc/systemd/system/$service_name
-release_files=(en.json install-runtime.mjs package.json package-lock.json LICENSE README.md)
-site_files=(index.html assets/favicon.ico assets/ChatGPT.cmd)
-required_files=("${release_files[@]}" src/main.cjs runtime/manifest.json
-    "${site_files[@]/#/public/}" public/panel.html public/setup.html public/panel-assets/app.mjs)
-# Earlier releases served everything from app/public and copied install.sh into app/.
-managed_entries=(src web public runtime "${release_files[@]}" node_modules .dots-cloud-release install.sh)
-uploaded_entries=(src runtime "${release_files[@]}" node_modules update.sh)
-change_requested=75
-guided_stop=76
+if (( EUID == 0 )); then
+	PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+fi
+unset CDPATH
+cd -P -- "$(dirname -- "$0")" || exit 1
+directory=$PWD
+uid=$(stat -c %u .) || exit 1
+owner=$(id -nu "$uid") || exit 1
+archive=https://github.com/Ocvira/Dots-Cloud/releases/latest/download/dots-cloud.tar.gz
+files=(LICENSE en.json package.json src/main.cjs src/mcp.cjs src/reports.cjs src/store.cjs src/text.cjs)
+space=100
 
-fail() {
-    printf '%s\n' "$1" >&2
-    exit 2
+# Only systemd administration runs with the caller's elevated privileges.
+account_error=
+if [[ $directory/ == */public/* ]]; then
+	account_error="Use a private installation directory outside public/."
+elif (( uid == 0 )); then
+	account_error="Use a directory owned by a non-root account."
+elif (( EUID != 0 && EUID != uid )); then
+	account_error="Open this menu as $owner or as administrator."
+elif (( EUID == 0 )) && ! command -v runuser >/dev/null; then
+	account_error="Install runuser or open this menu as $owner."
+fi
+
+as_owner() {
+	[[ -z $account_error ]] || return 1
+	if (( EUID == 0 )); then
+		runuser -u "$owner" -- "$@"
+	else
+		"$@"
+	fi
 }
 
-exists() {
-    [[ -e "$1" || -L "$1" ]]
+interactive=false
+cursor_hidden=false
+white= gray= green= yellow= red= reset= selected=
+if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]]; then
+	interactive=true
+	selected=$'\033[7m'
+	reset=$'\033[0m'
+	if [[ -z ${NO_COLOR:-} ]]; then
+		white=$'\033[97m'
+		gray=$'\033[90m'
+		green=$'\033[32m'
+		yellow=$'\033[33m'
+		red=$'\033[31m'
+	fi
+fi
+
+restore_cursor() {
+	if $cursor_hidden; then
+		printf '\033[?25h'
+		cursor_hidden=false
+	fi
+}
+trap restore_cursor EXIT
+
+divider() {
+	local rule
+	printf -v rule '%56s' ''
+	rule=${rule:0:${COLUMNS:-56}}
+	printf '%s%s%s\n' "$gray" "${rule// /─}" "$reset"
 }
 
-run_as_account() {
-    if [[ "$account_uid" = "$EUID" ]]; then
-        "$@"
-    elif (( EUID == 0 )); then
-        runuser -u "$account" -- "$@"
-    else
-        sudo -H -u "#$account_uid" -- "$@"
-    fi
+screen() {
+	if $interactive; then
+		printf '\033[2J\033[H'
+	fi
+	if [[ ${3:-} == ruled ]]; then
+		printf '%s%s%s%s%s\n' "$white" "$1" "$green" "${2:+ $2}" "$reset"
+		divider
+	else
+		printf '%s %s%s%s\n\n' "$1" "$green" "${2:-}" "$reset"
+	fi
 }
 
-check_release_location() {
-    local site=$1 directory=$2 work
-    work=$site/.dots-cloud-install
-    case "$directory/" in
-        "$site/"|"$site/public/"*|"$site/app/"*|"$site/data/"*|"$work/"*)
-            fail 'Use a separate release directory outside public/, app/, data/ and the installer working directory.'
-            ;;
-    esac
+field() {
+	printf '%-16s %s%s%s\n' "$1" "${3-$green}" "$2" "$reset"
 }
 
-missing_release_file() {
-    local directory=$1 file
-    for file in "${required_files[@]}"; do
-        if [[ ! -f "$directory/$file" || ! -r "$directory/$file" ]]; then
-            printf '%s\n' "$file"
-            return 0
-        fi
-    done
-    return 1
+problem() {
+	printf '\n%s%s%s\n' "$red" "$1" "$reset" >&2
+	return 1
 }
 
-menu_terminal() {
-    [[ -t 0 && -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]]
+pause() {
+	printf '\n'
+	read -r -p 'Press Enter to continue' || exit 0
 }
 
-screen_title() {
-    if menu_terminal; then
-        printf '\033[H\033[2J\033[1m%s\033[0m\n\n' "$1"
-    else
-        printf '\n%s\n\n' "$1"
-    fi
+# Each pair is an action and its label. Esc always takes the safe way out.
+menu() {
+	local -a actions=() labels=()
+	local width=18 row=0 cancel=0 i key rule count
+	while (( $# )); do
+		case "$1" in
+			back|exit|later|cancel) cancel=${#actions[@]} ;;
+		esac
+		actions+=("$1")
+		labels+=("$2")
+		if (( ${#2} > width )); then
+			width=${#2}
+		fi
+		shift 2
+	done
+	count=${#labels[@]}
+	printf '\n'
+	if ! $interactive; then
+		for ((i=0; i<count; i++)); do
+			printf '  %d. %s\n' "$((i+1))" "${labels[i]}"
+		done
+		while read -r -p 'Choose a number: ' key; do
+			if [[ $key =~ ^[1-9]$ ]] && (( key <= count )); then
+				choice=${actions[key-1]}
+				return
+			fi
+		done
+		exit 0
+	fi
+
+	printf -v rule '%*s' "$((width+4))" ''
+	rule=${rule// /─}
+	trap 'exit 130' INT
+	cursor_hidden=true
+	printf '\033[?25l'
+	printf '  ┌%s┐\n' "$rule"
+	while true; do
+		for ((i=0; i<count; i++)); do
+			if (( i == row )); then
+				printf '  │ %s %-*s %s │\n' "$selected" "$width" "${labels[i]}" "$reset"
+			else
+				printf '  │  %-*s  │\n' "$width" "${labels[i]}"
+			fi
+		done
+		printf '  └%s┘\n' "$rule"
+		IFS= read -rsn1 key || exit 0
+		if [[ $key == $'\033' ]]; then
+			if ! IFS= read -rsn2 -t 0.2 key; then
+				row=$cancel
+				break
+			fi
+			case "$key" in
+				'[A'|'OA') row=$(((row+count-1)%count)) ;;
+				'[B'|'OB') row=$(((row+1)%count)) ;;
+			esac
+		elif [[ -z $key ]]; then
+			break
+		fi
+		printf '\033[%dA' "$((count+1))"
+	done
+	printf '\033[%dA\033[J' "$((count+2))"
+	restore_cursor
+	trap - INT
+	choice=${actions[row]}
 }
 
-wait_for_menu() {
-    if [[ -t 0 && -t 1 ]]; then
-        printf '\nEnter to continue '
-        IFS= read -r _ || return 0
-    fi
+node_ready() {
+	command -v node >/dev/null || return 1
+	as_owner node -e '
+		let [major, minor] = process.versions.node.split(".").map(Number);
+		process.exitCode = major < 24 || (major === 24 && minor < 5) ? 1 : 0;
+	'
 }
 
-print_menu_options() {
-    local index
-    for index in "${!menu_labels[@]}"; do
-        if (( index == menu_index )); then
-            printf '\033[2K\r\033[7m > %s \033[0m\n' "${menu_labels[index]}"
-        else
-            printf '\033[2K\r   %s\n' "${menu_labels[index]}"
-        fi
-    done
+has_release_files() {
+	local file
+	[[ -d $1 && ! -L $1 && ! -L $1/src ]] || return 1
+	for file in "${files[@]}"; do
+		[[ -f $1/$file && ! -L $1/$file ]] || return 1
+	done
 }
 
-read_menu_keys() {
-    local key prefix direction
-    printf '%s\n' 'Up/Down  Move    Enter  Select    Esc  Back'
-    print_menu_options
-    while IFS= read -rsn1 key; do
-        if [[ -z "$key" ]]; then
-            return 0
-        fi
-        [[ "$key" = $'\e' ]] || continue
-        IFS= read -rsn1 -t 0.15 prefix || return 1
-        [[ "$prefix" = '[' || "$prefix" = O ]] || continue
-        IFS= read -rsn1 -t 0.15 direction || continue
-        case "$direction" in
-            A) menu_index=$(( (menu_index + ${#menu_labels[@]} - 1) % ${#menu_labels[@]} )) ;;
-            B) menu_index=$(( (menu_index + 1) % ${#menu_labels[@]} )) ;;
-            *) continue ;;
-        esac
-        printf '\033[%dA' "${#menu_labels[@]}"
-        print_menu_options
-    done
-    return 1
-}
-
-read_menu_numbers() {
-    local index answer
-    for index in "${!menu_labels[@]}"; do
-        printf '  %d. %s\n' "$((index + 1))" "${menu_labels[index]}"
-    done
-    while true; do
-        printf 'Choose [%d]: ' "$((menu_index + 1))"
-        IFS= read -r answer || return 1
-        [[ -n "$answer" ]] || return 0
-        for index in "${!menu_labels[@]}"; do
-            if [[ "$answer" = "$((index + 1))" || "${answer,,}" = "${menu_actions[index]}" ]]; then
-                menu_index=$index
-                return 0
-            fi
-        done
-    done
-}
-
-choose_menu() {
-    local title=$1 default=$2 index=0 menu_index=0 size rows columns width=44
-    local -a menu_labels=() menu_actions=()
-    shift 2
-    while (( $# >= 2 )); do
-        menu_actions+=("$1")
-        menu_labels+=("$2")
-        if [[ "$1" = "$default" ]]; then
-            menu_index=$index
-        fi
-        if (( ${#2} + 4 > width )); then
-            width=$(( ${#2} + 4 ))
-        fi
-        index=$((index + 1))
-        shift 2
-    done
-
-    menu_choice=''
-    printf '\n'
-    if [[ -n "$title" ]]; then
-        printf '%s\n' "$title"
-    fi
-    if menu_terminal &&
-        size=$(stty size 2>/dev/null) && read -r rows columns <<< "$size" &&
-        (( rows > ${#menu_labels[@]} + 2 && columns > width )); then
-        read_menu_keys || return 1
-    else
-        read_menu_numbers || return 1
-    fi
-    menu_choice=${menu_actions[menu_index]}
-}
-
-read_release_version() {
-    "${2:-node}" -e '
-        const version = require(process.argv[1]).version;
-        if (typeof version !== "string" || !version || /[\u0000-\u001f\u007f]/.test(version)) {
-            throw new Error("Missing or invalid version in package.json.");
-        }
-        console.log(version);
-    ' "$1/package.json"
-}
-
-release_version_label() {
-    if command -v node >/dev/null && [[ -r "$1/package.json" ]]; then
-        read_release_version "$1" || printf '%s\n' 'Unknown version'
-    else
-        printf '%s\n' 'Version unavailable'
-    fi
-}
-
-restore_download() {
-    if exists "$download_work/previous"; then
-        if ! exists "$local_release"; then
-            mv -T -- "$download_work/previous" "$local_release" || return 1
-            printf 'Previous release restored at %s\n' "$local_release"
-        elif exists "$download_work/next"; then
-            printf 'Cannot restore the previous release because %s already exists.\n' "$local_release" >&2
-            return 1
-        fi
-    fi
-    rm -rf -- "$download_work/next" "$download_work/previous" || return 1
-    rm -f -- "$download_work/dots-cloud.tar.gz" "$download_work/action" || return 1
-    rmdir -- "$download_work"
-}
-
-finish_download() {
-    local result=$?
-    if ! restore_download; then
-        printf 'Release working files are in %s. Choose Download release again to recover them.\n' "$download_work" >&2
-        if (( result == 0 )); then
-            result=2
-        fi
-    fi
-    exit "$result"
+release_version() {
+	as_owner node -e '
+		let pkg;
+		try {
+			pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+		} catch (error) {
+			console.error(error.message);
+			process.exit(1);
+		}
+		if (pkg?.name !== "dots-cloud" || typeof pkg.version !== "string" || !/^1\.1\.\d+(-[\w.-]+)?$/.test(pkg.version)) {
+			process.exit(1);
+		}
+		console.log(pkg.version);
+	' "$1/package.json"
 }
 
 download_release() {
-    local site=$1 missing
-    check_release_location "$site" "$local_release"
-    check_release_location "$site" "$download_work"
-    exec {release_fd}<"$manager_dir"
-    flock -n "$release_fd" || fail 'The release is currently in use by another Cloud operation.'
-    if exists "$local_release"; then
-        check_owner_directory "$local_release"
-        [[ "$(stat -c '%d' -- "$local_release")" = "$(stat -c '%d' -- "$manager_dir")" ]] ||
-            fail "The release and its working directory must be on the same filesystem: $local_release"
-    fi
-    if exists "$download_work"; then
-        check_owner_directory "$download_work"
-        if directory_has_entries "$download_work"; then
-            [[ -f "$download_work/action" && ! -L "$download_work/action" &&
-                "$(< "$download_work/action")" = download ]] ||
-                fail "Unrecognized release working files in $download_work."
-        fi
-        if exists "$download_work/previous"; then
-            check_owner_directory "$download_work/previous"
-        fi
-        screen_title 'Recover release'
-        printf '%-16s%s\n' 'Destination' "$local_release"
-        if choose_menu 'Recover the release download?' back recover 'Recover release' back 'Back' &&
-            [[ "$menu_choice" = recover ]]; then
-            restore_download
-        fi
-        return 0
-    fi
-
-    command -v curl >/dev/null || fail 'Install curl to download the GitHub release.'
-    command -v tar >/dev/null || fail 'Install tar to extract the GitHub release.'
-    screen_title 'Download release'
-    printf '%-16s%s\n' 'Source' 'GitHub Releases' 'Destination' "$local_release"
-    if ! choose_menu '' back download 'Download release' back 'Back' ||
-        [[ "$menu_choice" != download ]]; then
-        return 0
-    fi
-
-    mkdir -m 700 -- "$download_work"
-    trap finish_download EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    printf '%s\n' download > "$download_work/action"
-    mkdir -m 755 -- "$download_work/next"
-    curl --disable --fail --location --proto '=https' --proto-redir '=https' \
-        --output "$download_work/dots-cloud.tar.gz" "$github_archive" ||
-        fail 'Could not download dots-cloud.tar.gz from GitHub Releases.'
-    (
-        umask 022
-        tar -xzf "$download_work/dots-cloud.tar.gz" -C "$download_work/next" --no-same-owner --no-same-permissions
-    )
-    if missing=$(missing_release_file "$download_work/next"); then
-        fail "The downloaded release does not contain $missing."
-    fi
-    if command -v node >/dev/null; then
-        read_release_version "$download_work/next" >/dev/null ||
-            fail 'Could not read the downloaded release version.'
-    fi
-
-    if exists "$local_release"; then
-        check_owner_directory "$local_release"
-        printf 'Current release: %s\nDownloaded release: %s\n' \
-            "$(release_version_label "$local_release")" "$(release_version_label "$download_work/next")"
-        if ! choose_menu 'Replace the local release files?' back replace 'Replace local release' back 'Keep local files' ||
-            [[ "$menu_choice" != replace ]]; then
-            return 0
-        fi
-        mv -T -- "$local_release" "$download_work/previous"
-    fi
-    mv -nT -- "$download_work/next" "$local_release"
-    if exists "$download_work/next"; then
-        fail "The release destination is already occupied: $local_release"
-    fi
-    printf 'Release ready in %s\n' "$local_release"
+	local tool
+	screen 'Download Dots Cloud' 'from GitHub'
+	field 'Destination' "$directory/release/"
+	for tool in curl tar gzip; do
+		if ! command -v "$tool" >/dev/null; then
+			problem "Install $tool first."
+			return 1
+		fi
+	done
+	if [[ -L release || ( -e release && ! -d release ) ]]; then
+		problem 'Expected a regular directory at release/.'
+		return 1
+	fi
+	printf '\nDownloading the latest release...\n'
+	fetch_release
 }
 
-check_owner_directory() {
-    local directory=$1
-    [[ -d "$directory" && ! -L "$directory" ]] || fail "Expected a directory: $directory"
-    [[ "$(stat -c '%u' -- "$directory")" = "$EUID" && -r "$directory" && -w "$directory" && -x "$directory" ]] ||
-        fail "The current user must own and have full access to $directory"
-}
+fetch_release() (
+	local version
+	tmp=$(as_owner mktemp -d ./.dots-download-XXXXXXXX) || return 1
+	# Keep the old source if an interruption prevents restoring its name.
+	trap 'restore_cursor
+	if [[ -d $tmp/previous ]]; then
+		if [[ ! -e release && ! -L release ]]; then
+			as_owner mv -T -- "$tmp/previous" release
+		fi
+		if [[ -d $tmp/previous ]]; then
+			problem "Previous release kept in $directory/$tmp/previous/"
+			exit 1
+		fi
+	fi
+	as_owner rm -rf -- "$tmp"' EXIT
 
-set_site_paths() {
-    app=$site/app
-    data=$site/data
-    database=$data/cloud.sqlite
-    logs=$data/logs
-    public_root=$site/public
-    work=$site/.dots-cloud-install
-    next=$work/next
-    clean_backup=$work/backup
-    fresh_data=$work/new-data
-}
+	if ! as_owner curl --fail --location --proto '=https' --output "$tmp/release.tar.gz" "$archive"; then
+		problem 'Download failed. You can upload Dots Cloud 1.1 to release/.'
+		return 1
+	fi
+	as_owner mkdir "$tmp/release" || return 1
+	as_owner tar -xzf "$tmp/release.tar.gz" -C "$tmp/release" --no-same-owner -- "${files[@]}" || return 1
+	if ! has_release_files "$tmp/release" || ! version=$(release_version "$tmp/release"); then
+		problem 'Expected a Dots Cloud 1.1 release.'
+		return 1
+	fi
 
-check_site_directory() {
-    [[ "$1" != / && "$1" != *[[:cntrl:]]* ]] || fail 'Invalid site directory.'
-}
-
-check_app_directory() {
-    local directory=$1
-    check_owner_directory "$directory"
-    [[ "$(stat -c '%d' -- "$directory")" = "$(stat -c '%d' -- "$site")" ]] ||
-        fail "The application and its working directory must be on the same filesystem: $directory"
-}
-
-read_installed_version() {
-    local directory=$1
-    [[ -f "$directory/.dots-cloud-release" && ! -L "$directory/.dots-cloud-release" ]] ||
-        fail "Missing or invalid installation record in $directory"
-    IFS= read -r installed_version < "$directory/.dots-cloud-release" ||
-        fail "Cannot read the installed version in $directory"
-    [[ -n "$installed_version" && "$installed_version" != *[[:cntrl:]]* ]] ||
-        fail "Invalid installed version in $directory"
-}
-
-check_dependencies() {
-    local tool
-    missing=0
-    node_binary=''
-    for tool in node npm tar unzip sha256sum df; do
-        if ! command -v "$tool" >/dev/null; then
-            printf 'Required to prepare Cloud: %s\n' "$tool"
-            missing=1
-        fi
-    done
-    if node_binary=$(command -v node); then
-        if ! "$node_binary" -e '
-            const requirement = require(process.argv[1]).engines.node;
-            let minimum = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(requirement);
-            if (!minimum) {
-                throw new Error("Unrecognized Node.js requirement in package.json: " + requirement);
-            }
-            let required = minimum.slice(1).map(Number),
-                current = process.versions.node.split(".").map(Number),
-                difference = current.findIndex((value, index) => value !== required[index]);
-            if (difference !== -1 && current[difference] < required[difference]) {
-                console.error("Node.js " + requirement + " is required. Found " + process.versions.node + ".");
-                process.exitCode = 1;
-            }
-        ' "$release_dir/package.json"; then
-            missing=1
-        fi
-    fi
-}
-
-managed_entry() {
-    local entry
-    for entry in "${managed_entries[@]}"; do
-        if [[ "$1" = "$entry" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-directory_has_entries() (
-    shopt -s dotglob nullglob
-    set -- "$1"/*
-    (( $# > 0 ))
+	if [[ -d release ]]; then
+		field 'Local release' "$source_label" "$source_color"
+		field 'GitHub release' "$version"
+		printf '\nReplace the contents of release/?\n'
+		printf 'This removes local edits in release/. The installed app stays unchanged.\n'
+		menu cancel Cancel replace 'Replace release/'
+		[[ $choice == replace ]] || return 0
+		as_owner mv -T -- release "$tmp/previous" || return 1
+	fi
+	as_owner mv -T -- "$tmp/release" release || return 1
+	if [[ -d $tmp/previous ]]; then
+		as_owner rm -rf -- "$tmp/previous" || return 1
+	fi
+	printf '\nDots Cloud %s is ready in release/.\n' "$version"
+	pause
 )
 
-check_recovery() {
-    local directory
-    check_owner_directory "$work"
-    interrupted_action=''
-    if exists "$work/action"; then
-        [[ -f "$work/action" && ! -L "$work/action" ]] || fail "Invalid recovery data in $work"
-        interrupted_action=$(< "$work/action")
-        case "$interrupted_action" in
-            clean)
-                for directory in "$clean_backup" "$clean_backup/app" "$clean_backup/data" "$fresh_data"; do
-                    if exists "$directory"; then
-                        check_app_directory "$directory"
-                    fi
-                done
-                if exists "$clean_backup"; then
-                    [[ -f "$work/backup-name" && ! -L "$work/backup-name" ]] ||
-                        fail "Invalid backup record in $work"
-                    read_backup_path
-                fi
-                ;;
-            install|update|remove) ;;
-            '')
-                if exists "$work/next" || exists "$work/previous" || exists "$work/uploaded"; then
-                    fail "Incomplete recovery data in $work"
-                fi
-                ;;
-            *) fail "Unrecognized recovery data in $work" ;;
-        esac
-    elif directory_has_entries "$work"; then
-        fail "Unrecognized working directory: $work"
-    fi
-    if exists "$work/previous"; then
-        check_app_directory "$work/previous"
-    fi
-    if exists "$work/uploaded"; then
-        check_owner_directory "$work/uploaded"
-    fi
+port_available() {
+	as_owner node -e '
+		let server = require("node:net").createServer();
+		server.on("error", error => {
+			console.error(error.code === "EADDRINUSE" ? "Port " + error.port + " is in use." : error.message);
+			process.exitCode = 1;
+		});
+		server.listen(Number(process.argv[1]), "127.0.0.1", () => {
+			console.log(server.address().port);
+			server.close();
+		});
+	' "$1"
 }
 
-read_backup_path() {
-    local name
-    name=$(< "$work/backup-name") || fail "Cannot read the backup record in $work"
-    [[ "$name" =~ ^dots-cloud-backup-[0-9]{8}-[0-9]{6}Z-[0-9]+$ ]] ||
-        fail "Invalid backup name in $work"
-    backup=$site/$name
+valid_port() {
+	[[ $1 =~ ^[1-9][0-9]{3,4}$ ]] && (( $1 >= 1024 && $1 <= 65535 ))
 }
 
-check_release() {
-    local file
-    if file=$(missing_release_file "$release_dir"); then
-        fail "Missing or unreadable release file: $release_dir/$file"
-    fi
-    [[ ! -L "$release_dir/public/panel-assets" ]] ||
-        fail "Expected a panel assets directory in $release_dir/public"
-    check_dependencies
-    (( missing == 0 )) || fail 'Install the requirements listed above, then run this script again.'
-    release_version=$(read_release_version "$release_dir" "$node_binary") || fail 'Invalid release version.'
-    ffmpeg_sha256=$("$node_binary" -p 'require(process.argv[1]).ffmpeg?.sha256 || ""' "$release_dir/runtime/manifest.json")
-    [[ "$ffmpeg_sha256" =~ ^[0-9a-f]{64}$ ]] || fail 'This release needs a valid FFmpeg SHA-256 in runtime/manifest.json.'
+ask_port() {
+	local suggested=$1 input prompt
+	chosen_port=
+	divider
+	printf '\n%sChoose the local MCP port (1024–65535)%s\n\n' "$white" "$reset"
+	# Readline ignores the color sequence when calculating the cursor position.
+	printf -v prompt '%-16s \001%s\002' 'MCP port' "$yellow"
+	while true; do
+		if $interactive; then
+			printf '\n\n%sEnter  Continue     Clear + Enter  Back%s\r\033[2A' "$gray" "$reset"
+			IFS= read -r -e -i "$suggested" -p "$prompt" input || input=
+			printf '%s\033[J' "$reset"
+		else
+			printf '%-16s [%s] ' 'MCP port' "$suggested"
+			IFS= read -r input || return 0
+			input=${input:-$suggested}
+		fi
+		[[ -n $input ]] || return 0
+		if ! valid_port "$input"; then
+			printf '%sEnter a number from 1024 to 65535.%s\n' "$yellow" "$reset"
+		elif port_available "$input" >/dev/null; then
+			chosen_port=$input
+			return 0
+		else
+			suggested=$(port_available 0) || return 1
+		fi
+	done
 }
 
-check_public_paths() {
-    local directory file
-    for directory in "$public_root" "$public_root/assets"; do
-        if exists "$directory"; then
-            [[ -d "$directory" && ! -L "$directory" ]] || fail "Expected a public directory: $directory"
-        fi
-    done
-    for file in "${site_files[@]}"; do
-        if exists "$public_root/$file" && [[ ! -f "$public_root/$file" ]]; then
-            fail "Expected a public file: $public_root/$file"
-        fi
-    done
+name=${directory##*/}
+if [[ $name != dots-cloud && $name != dots-cloud-* ]]; then
+	name=dots-cloud-$name
+fi
+unit=$name.service
+unit_file=/etc/systemd/system/$unit
+
+service_state() {
+	local info key value load= folder= user= fragment= state=
+	service=unavailable
+	autostart=
+	main_pid=
+	if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null; then
+		return
+	fi
+	if [[ -n $account_error || ! $unit =~ ^[a-zA-Z0-9._-]+$ ]]; then
+		return
+	fi
+	info=$(systemctl show -p LoadState -p ActiveState -p MainPID -p UnitFileState -p WorkingDirectory -p User -p FragmentPath -- "$unit") || return
+	while IFS='=' read -r key value; do
+		case "$key" in
+			LoadState) load=$value ;;
+			ActiveState) state=$value ;;
+			MainPID) main_pid=$value ;;
+			UnitFileState) autostart=$value ;;
+			FragmentPath) fragment=$value ;;
+			WorkingDirectory) folder=$value ;;
+			User) user=$value ;;
+		esac
+	done <<< "$info"
+	if [[ $load == not-found && ! -e $unit_file && ! -L $unit_file ]]; then
+		service=missing
+	elif [[ $load == loaded && $folder == "$directory/app" && $user == "$owner" && $fragment == "$unit_file" ]]; then
+		service=$state
+	else
+		service=conflict
+	fi
 }
 
-check_data_paths() {
-    check_public_paths
-    if exists "$data"; then
-        check_owner_directory "$data"
-    fi
-    if exists "$logs"; then
-        check_owner_directory "$logs"
-    fi
-    if exists "$database"; then
-        [[ -f "$database" && ! -L "$database" && -r "$database" && -w "$database" ]] ||
-            fail "Expected a database file writable by the current user: $database"
-        [[ "$(stat -c '%u' -- "$database")" = "$EUID" ]] || fail "The current user must own $database"
-    fi
+# An HTTP reply on a copied port may come from the original directory.
+# The reported PID is only compared, never used to send a signal.
+check_cloud() {
+	local response
+	cloud='Unknown'
+	if ! response=$(as_owner node -e '
+		let request = require("node:http").request({
+			host: "127.0.0.1", port: Number(process.argv[1]), method: "HEAD",
+			path: "/mcp", signal: AbortSignal.timeout(1500)
+		}, response => {
+			let pid = response.headers["x-dots-cloud-pid"];
+			console.log(response.statusCode === 204 && /^[1-9]\d*$/.test(pid) ? pid : "busy");
+			response.resume();
+		});
+		request.on("error", error => console.log(error.code === "ECONNREFUSED" ? "offline" : "unreachable"));
+		request.end();
+	' "$configured"); then
+		return 1
+	fi
+	case "$response" in
+		offline) cloud=Stopped ;;
+		unreachable) cloud='No response' ;;
+		busy) cloud='Port in use' ;;
+		*)
+			if [[ $response =~ ^[1-9][0-9]*$ ]] && as_owner test "app" -ef "/proc/$response/cwd"; then
+				cloud=Running
+				if [[ $service == active && $response != "$main_pid" ]]; then
+					cloud='Different process'
+				fi
+			else
+				cloud='Port in use'
+			fi
+			;;
+	esac
 }
 
-print_size() {
-    local directory=$site available
-    if [[ ! -d "$directory" ]]; then
-        directory=$(dirname -- "$directory")
-    fi
-    available=$(df -Pk -- "$directory" | awk 'END {print $4}')
-    [[ "$available" =~ ^[0-9]+$ ]] || fail "Could not read free disk space for $directory"
-    "$node_binary" -e '
-        const mib = 1024 ** 2,
-            gib = 1024 ** 3;
-        let size = require(process.argv[1]).installSize,
-            available = Number(process.argv[2]) * 1024,
-            display = bytes => bytes >= gib ? (bytes / gib).toFixed(1) + " GiB" : (bytes / mib).toFixed(1) + " MiB";
-
-        console.log("Disk free       " + display(available));
-        if (size === undefined) {
-            console.log("Disk needed     Not measured");
-        } else {
-            if (!size || !Number.isSafeInteger(size.installedBytes) || size.installedBytes <= 0 ||
-                !Number.isSafeInteger(size.requiredBytes) || size.requiredBytes < size.installedBytes) {
-                throw new Error("Invalid installation sizes in runtime/manifest.json.");
-            }
-            console.log("Disk needed     " + display(size.requiredBytes) + " during setup");
-            console.log("Installed size  " + display(size.installedBytes));
-            if (available < size.requiredBytes) {
-                console.error("Not enough disk space for this release.");
-                process.exitCode = 2;
-            }
-        }
-    ' "$release_dir/runtime/manifest.json" "$available"
+show_status() {
+	field 'Directory' "$directory"
+	if [[ -n $installed ]]; then
+		field 'Version' "$installed"
+	fi
+	field 'Local release' "$source_label" "$source_color"
+	if [[ -n $configured ]]; then
+		field 'MCP' "http://127.0.0.1:$configured/mcp"
+	fi
+	if [[ -n $cloud ]]; then
+		if [[ $cloud == Running ]]; then
+			field 'Status' "$cloud"
+		else
+			field 'Status' "$cloud" "$yellow"
+		fi
+	fi
+	case "$service" in
+		conflict) field 'Name in use' "$unit" "$yellow" ;;
+		missing) [[ -z $installed ]] || field 'Service' 'Not configured' "$yellow" ;;
+		unavailable) [[ -z $installed ]] || field 'Service' 'systemd unavailable' "$yellow" ;;
+		*)
+			local color=$yellow
+			[[ $service == active ]] && color=$green
+			[[ $service == failed ]] && color=$red
+			field 'Service' "$unit ($service)" "$color"
+			if [[ $autostart == enabled ]]; then
+				field 'Autostart' 'Enabled'
+			else
+				field 'Autostart' "${autostart:-Unknown}" "$yellow"
+			fi
+			;;
+	esac
 }
 
-show_plan() {
-    local operation=$1 version="${release_version:-${installed_version:-}}" database_action='keep' heading="${1^}"
-    if [[ "$operation" = clean ]]; then
-        heading='Clean install'
-    fi
-    screen_title "$heading Dots Cloud${version:+ $version}"
-    printf '%-16s%s\n' 'Site' "$site" 'Run as' "$(id -un)"
-    case "$action" in
-        install|update|clean)
-            if [[ "$action" = clean ]]; then
-                database_action='replace'
-            elif ! exists "$database"; then
-                database_action='create'
-            fi
-            if [[ "$action" != install ]]; then
-                printf '%-16s%s\n' 'Installed' "$installed_version"
-            fi
-            printf '\n'
-            printf '%-16s%s\n' 'Web root' "${public_root#"$site/"}/ (index.html, assets/)" \
-                'Application' "${app#"$site/"}/" 'Database' "${database#"$site/"} ($database_action)" \
-                'Logs' "${logs#"$site/"}/"
-            if [[ "$action" = clean ]]; then
-                printf '%-16s%s\n' 'Backup' "${backup#"$site/"}/ (previous app and data)"
-            fi
-            printf '\n'
-            print_size
-            ;;
-        remove)
-            printf '\nRemove Cloud files from %s/.\nKeep %s/, %s/ and personal files.\n' \
-                "${app#"$site/"}" "${public_root#"$site/"}" "${data#"$site/"}"
-            ;;
-        recover)
-            if [[ "$interrupted_action" = clean ]] && exists "$clean_backup"; then
-                printf 'Recover the interrupted clean installation. Previous files are kept in %s until recovery is complete.\n' "$work"
-                if clean_committed; then
-                    printf 'Keep the new installation and move the previous app and data to %s\n' "$backup"
-                else
-                    printf 'Restore the previous app and data to %s\n' "$site"
-                fi
-            fi
-            if [[ -d "$work/previous" ]] && ! exists "$app"; then
-                printf 'Restore the previous application to %s\n' "$app"
-            fi
-            if [[ -d "$work/uploaded" && ! -f "$app/.dots-cloud-release" ]]; then
-                printf 'Restore the unpacked release files to %s\n' "$site"
-            fi
-            printf 'Clear the interrupted operation in %s\n' "$work"
-            ;;
-    esac
-    if [[ "$action" != install ]]; then
-        printf '\nStop Cloud before continuing.\n'
-    fi
+status_details() {
+	screen 'Cloud status'
+	read_installation
+	show_status
+	printf '\n'
+	field 'Run as' "$owner"
+	field 'Configuration' 'data/config.json'
+	field 'Logs' 'data/logs/'
+	if [[ -n $issue ]]; then
+		printf '\n%s%s%s\n' "$yellow" "$issue" "$reset"
+	elif [[ $cloud == 'Port in use' ]] && service_stopped; then
+		printf '\nPort %s belongs to another listener. Choose a free port in Settings.\n' "$configured"
+	elif [[ $cloud == 'No response' || $service == failed || ( $service == active && $cloud != Running ) ]]; then
+		printf '\nCloud is not responding as expected. Check Logs.\n'
+	fi
+	pause
 }
 
-lock_site() {
-    exec {lock_fd}<"$site"
-    flock -n "$lock_fd" || fail "Another Cloud operation is using $site"
+create_service() {
+	local node_path
+	node_path=$(command -v node) || return
+	if [[ ! $directory =~ ^/[a-zA-Z0-9._/-]+$ || ! $owner =~ ^[a-zA-Z0-9_-]+$ || ! $node_path =~ ^/[a-zA-Z0-9._/-]+$ ]]; then
+		printf 'Use only letters, digits, dot, dash or underscore in paths and account names.\n'
+		return 1
+	fi
+	screen 'Automatic startup'
+	printf 'Start Cloud now and on every boot?\n\n'
+	field 'Service file' "$unit_file"
+	field 'Run as' "$owner"
+	field 'Directory' "$directory/app"
+	field 'Command' "$node_path src/main.cjs start"
+	menu create 'Create and start service' later 'Later'
+	[[ $choice == create ]] || return 0
+
+	service_state
+	if [[ $service != missing || $EUID != 0 ]]; then
+		problem "Cannot create $unit. Check the name and administrator rights."
+		return 1
+	fi
+	port_available "$configured" >/dev/null || return
+	(
+		umask 022
+		set -C
+		cat > "$unit_file" <<EOF
+[Unit]
+Description=Dots Cloud ($name)
+After=network.target
+
+[Service]
+Type=exec
+User=$owner
+WorkingDirectory=$directory/app
+ExecStart=$node_path src/main.cjs start
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	) || return
+	systemctl daemon-reload || return 1
+	manage_service enable --now
 }
 
-lock_release() {
-    if [[ "$site" != "$manager_dir" ]]; then
-        exec {release_fd}<"$manager_dir"
-        flock -sn "$release_fd" || fail 'The release is currently being downloaded.'
-    fi
-    if exists "$download_work"; then
-        fail "Use Download release to finish recovery of $download_work before installing."
-    fi
+service_exists() {
+	[[ $service != missing && $service != conflict && $service != unavailable ]]
 }
 
-require_cloud_stopped() {
-    local configured_directory active_state
-    if [[ "$action" = install || ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null; then
-        return 0
-    fi
-    if configured_directory=$(systemctl show --property=WorkingDirectory --value "$service_name" 2>/dev/null) &&
-        [[ "$configured_directory" = "$app" ]]; then
-        active_state=$(systemctl show --property=ActiveState --value "$service_name")
-        case "$active_state" in
-            inactive|failed) ;;
-            *) fail "Stop $service_name for this site before continuing." ;;
-        esac
-    fi
+service_stopped() {
+	! service_exists || [[ $service == inactive || $service == failed ]]
 }
 
-copy_personal_files() (
-    shopt -s dotglob nullglob
-    local entry
-    for entry in "$app"/*; do
-        if ! managed_entry "${entry##*/}"; then
-            cp -a -- "$entry" "$next/"
-        fi
-    done
-)
-
-prepare_release() (
-    local ffmpeg file previous_runtime checksum
-    previous_runtime=${1:-"$release_dir/runtime"}
-    printf 'Preparing Dots Cloud %s ...\n' "$release_version"
-    tar -C "$release_dir" --exclude=node_modules --exclude=package-lock.json -cf - src |
-        tar -C "$next" -xf -
-    mkdir -m 700 -- "$next/web"
-    cp -a -- "$release_dir/public/panel.html" "$release_dir/public/setup.html" "$release_dir/public/panel-assets" "$next/web/"
-    for file in "${release_files[@]}"; do
-        cp -- "$release_dir/$file" "$next/"
-    done
-    mkdir -m 700 -- "$next/runtime" "$work/tmp"
-    cp -- "$release_dir/runtime/manifest.json" "$next/runtime/"
-    cd -- "$next"
-    export TMPDIR="$work/tmp"
-    export npm_config_cache="$work/npm"
-    export XDG_CACHE_HOME="$work/cache"
-    unset FFMPEG_BIN FFMPEG_BINARY_RELEASE FFMPEG_BINARIES_URL
-    printf '%s\n' 'Installing npm dependencies ...'
-    npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-    ffmpeg=$next/node_modules/ffmpeg-static/ffmpeg
-    if [[ ! -x "$ffmpeg" ]]; then
-        npm rebuild ffmpeg-static --ignore-scripts=false
-        [[ -x "$ffmpeg" ]] || fail 'The FFmpeg executable was not installed.'
-    fi
-    checksum=$(sha256sum < "$ffmpeg")
-    [[ "${checksum%% *}" = "$ffmpeg_sha256" ]] || fail 'FFmpeg SHA-256 does not match the release.'
-    "$ffmpeg" -version >/dev/null
-    printf '%s\n' 'Preparing the Cloud runtime ...'
-    "$node_binary" --use-env-proxy install-runtime.mjs "$previous_runtime"
-    printf '%s\n' "$release_version" > "$next/.dots-cloud-release"
-)
-
-publish_site_files() (
-    local directory file source
-    umask 022
-    check_public_paths
-    for directory in "$public_root" "$public_root/assets"; do
-        if ! exists "$directory"; then
-            mkdir -m 755 -- "$directory"
-        fi
-    done
-    for file in "${site_files[@]}"; do
-        if ! exists "$public_root/$file"; then
-            source=$release_dir/public/$file
-            if [[ "$file" = index.html && -f "$app/content/home/index.html" && ! -L "$app/content/home/index.html" ]]; then
-                source=$app/content/home/index.html
-            fi
-            install -m 644 -- "$source" "$work/site-file"
-            cp -nT -- "$work/site-file" "$public_root/$file"
-        fi
-        [[ -f "$public_root/$file" ]] || fail "Public file is missing: $public_root/$file"
-    done
-)
-
-prepare_site_data() {
-    if ! exists "$data"; then
-        mkdir -m 700 -- "$data"
-    else
-        chmod 700 -- "$data"
-    fi
-    if ! exists "$logs"; then
-        mkdir -m 700 -- "$logs"
-    fi
-    if exists "$database"; then
-        chmod 600 -- "$database"
-    else
-        setup_code=$("$node_binary" "$next/src/main.cjs" setup-code "$database")
-    fi
-}
-
-clean_committed() {
-    [[ -d "$clean_backup/app" && -d "$clean_backup/data" &&
-        -f "$app/.dots-cloud-release" && -f "$database" ]] &&
-        ! exists "$next" && ! exists "$fresh_data"
-}
-
-publish_backup() {
-    if exists "$backup"; then
-        printf 'The backup destination already exists: %s\n' "$backup" >&2
-        return 1
-    fi
-    mv -nT -- "$clean_backup" "$backup" || return 1
-    if exists "$clean_backup"; then
-        printf 'Could not move the previous files to %s\n' "$backup" >&2
-        return 1
-    fi
-    printf 'Previous application and data: %s\n' "$backup"
-}
-
-restore_clean() {
-    if clean_committed; then
-        publish_backup
-        return
-    fi
-    if exists "$clean_backup/data"; then
-        if exists "$data"; then
-            if exists "$fresh_data"; then
-                printf 'Cannot restore previous data because %s already exists.\n' "$data" >&2
-                return 1
-            fi
-            mv -T -- "$data" "$fresh_data" || return 1
-        fi
-        mv -T -- "$clean_backup/data" "$data" || return 1
-    fi
-    if exists "$clean_backup/app"; then
-        if exists "$app"; then
-            printf 'Cannot restore the previous application because %s already exists.\n' "$app" >&2
-            return 1
-        fi
-        mv -T -- "$clean_backup/app" "$app" || return 1
-        printf 'Previous installation restored at %s\n' "$site"
-    fi
-}
-
-restore_previous() {
-    local entry
-    if [[ "$interrupted_action" = clean ]]; then
-        restore_clean
-        return
-    fi
-    if [[ -d "$work/previous" ]]; then
-        if ! exists "$app"; then
-            mv -T -- "$work/previous" "$app" || return 1
-            printf 'Previous application restored at %s\n' "$app"
-        elif exists "$next"; then
-            printf 'Cannot restore %s because %s already exists.\n' "$work/previous" "$app" >&2
-            return 1
-        fi
-    fi
-    if [[ -d "$work/uploaded" && ! -f "$app/.dots-cloud-release" ]]; then
-        for entry in "${uploaded_entries[@]}"; do
-            if exists "$work/uploaded/$entry"; then
-                if exists "$site/$entry"; then
-                    printf 'Cannot restore %s because it already exists.\n' "$site/$entry" >&2
-                    return 1
-                fi
-                mv -T -- "$work/uploaded/$entry" "$site/$entry" || return 1
-            fi
-        done
-    fi
-}
-
-clear_work() {
-    if [[ "$interrupted_action" = clean ]]; then
-        if exists "$clean_backup"; then
-            rmdir -- "$clean_backup" || return 1
-        fi
-        rm -rf -- "$fresh_data" || return 1
-        rm -f -- "$work/backup-name" || return 1
-    fi
-    rm -rf -- "$work/next" "$work/previous" "$work/tmp" "$work/npm" "$work/cache" "$work/uploaded" || return 1
-    rm -f -- "$work/action" "$work/site-file" || return 1
-    rmdir -- "$work"
-}
-
-finish_on_error() {
-    local result=$?
-    if (( result != 0 )); then
-        printf 'Cloud %s stopped during %s.\n' "$action" "$step" >&2
-        if ! restore_previous || ! clear_work; then
-            printf 'Run sh dots-cloud.sh recover for this site to finish recovery in %s.\n' "$work" >&2
-        fi
-    fi
-    if (( result == change_requested || result == guided_stop )); then
-        result=2
-    fi
-    exit "$result"
-}
-
-apply_plan() {
-    if [[ "$action" = recover ]]; then
-        restore_previous
-        clear_work
-        printf '%s\n' 'Recovery complete.'
-        return "$guided_stop"
-    fi
-
-    mkdir -m 700 -- "$work"
-    interrupted_action=$action
-    step='preparation'
-    trap finish_on_error EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    printf '%s\n' "$action" > "$work/action"
-    mkdir -m 700 -- "$next"
-    case "$action" in
-        install)
-            step='dependency installation'
-            prepare_release
-            ;;
-        update|clean)
-            step='dependency installation'
-            prepare_release "$app/runtime"
-            ;;
-    esac
-    if [[ "$action" != remove ]]; then
-        step='publishing site files'
-        publish_site_files
-    fi
-    if [[ "$action" = clean ]]; then
-        step='preparing a new database'
-        printf '%s\n' "${backup##*/}" > "$work/backup-name"
-        mkdir -m 700 -- "$clean_backup" "$fresh_data" "$fresh_data/logs"
-        setup_code=$("$node_binary" "$next/src/main.cjs" setup-code "$fresh_data/cloud.sqlite")
-        chmod 600 -- "$fresh_data/cloud.sqlite"
-        step='replacing the application and data'
-        require_cloud_stopped
-        mv -T -- "$app" "$clean_backup/app"
-        mv -T -- "$data" "$clean_backup/data"
-        mv -T -- "$fresh_data" "$data"
-        mv -T -- "$next" "$app"
-        step='saving the previous installation'
-        publish_backup
-    else
-        step='copying personal files'
-        copy_personal_files
-        if [[ "$action" = install ]]; then
-            step='data preparation'
-            prepare_site_data
-        fi
-        step='application replacement'
-        if [[ "$action" = update ]]; then
-            require_cloud_stopped
-        fi
-        if exists "$app"; then
-            mv -T -- "$app" "$work/previous"
-        fi
-        mv -T -- "$next" "$app"
-    fi
-    trap - EXIT INT TERM
-    clear_work || fail "The application was replaced. Run sh dots-cloud.sh recover for this site to clear $work."
-
-    if [[ "$action" = remove ]]; then
-        printf 'Cloud application removed. Database: %s\nLogs: %s\n' "$database" "$logs"
-        return
-    fi
-    screen_title "Dots Cloud $release_version installed"
-    printf '%-16s%s\n' 'Site' "$site" 'Web root' "${public_root#"$site/"}/" 'Database' "${database#"$site/"}"
-    if [[ "$action" = install || "$action" = clean ]]; then
-        if [[ -n "$setup_code" ]]; then
-            printf '%-16s%s\n' 'Setup code' "$setup_code"
-        else
-            printf '%s\n' 'Existing settings kept.'
-        fi
-    fi
-}
-
-review_operation() {
-    local parent entry operation apply_label
-    local -a choices
-    action=$1
-    operation=$action
-    case "$action" in
-        install|update|remove|recover) ;;
-        *) fail 'Invalid Cloud operation.' ;;
-    esac
-    site=$(realpath -m -- "$2")
-    check_site_directory "$site"
-    set_site_paths
-    release_dir=$3
-    setup_code=''
-    interrupted_action=''
-    backup=''
-
-    if exists "$site"; then
-        check_owner_directory "$site"
-        lock_site
-    elif [[ "$action" = install ]]; then
-        parent=$(dirname -- "$site")
-        [[ -d "$parent" && -w "$parent" && -x "$parent" ]] ||
-            fail "Use a site directory under a writable parent: $parent"
-    fi
-    if exists "$app"; then
-        check_app_directory "$app"
-    fi
-
-    if exists "$work"; then
-        check_recovery
-        action=recover
-        operation=recover
-    elif [[ "$action" = recover ]]; then
-        printf 'No interrupted Cloud operation was found in %s.\n' "$site"
-        return "$guided_stop"
-    elif [[ "$action" = install ]]; then
-        if exists "$app/.dots-cloud-release"; then
-            read_installed_version "$app"
-            screen_title 'Install Dots Cloud'
-            printf '%-16s%s\n' 'Site' "$site" 'Installed' "$installed_version"
-            choose_menu '' back \
-                keep 'Reinstall and keep data' clean 'Clean installation' \
-                change 'Change site or user' back 'Back' || return "$guided_stop"
-            case "$menu_choice" in
-                keep) action=update; operation=reinstall ;;
-                clean) action=clean; operation=clean ;;
-                change) return "$change_requested" ;;
-                back) return "$guided_stop" ;;
-            esac
-        else
-            for entry in "${managed_entries[@]}"; do
-                if exists "$app/$entry"; then
-                    fail "An existing application file would be replaced: $app/$entry"
-                fi
-            done
-        fi
-    elif [[ "$action" = update ]] && ! exists "$app/.dots-cloud-release"; then
-        printf 'No Dots Cloud installation was found in %s. Choose install or another site directory.\n' "$site" >&2
-        return "$change_requested"
-    else
-        read_installed_version "$app"
-    fi
-
-    if [[ "$action" = install || "$action" = update || "$action" = clean ]]; then
-        lock_release
-        release_dir=$(realpath -m -- "$release_dir")
-        check_release_location "$site" "$release_dir"
-        check_release
-        check_data_paths
-        if [[ "$action" != install && ! -f "$database" ]]; then
-            fail "Database not found: $database"
-        fi
-        if [[ "$action" = clean ]]; then
-            check_app_directory "$data"
-            backup=$site/dots-cloud-backup-$(date -u +%Y%m%d-%H%M%SZ)-$$
-            ! exists "$backup" || fail "The backup destination already exists: $backup"
-        fi
-    fi
-    show_plan "$operation"
-    case "$operation" in
-        clean) apply_label='Install with a new database' ;;
-        reinstall) apply_label='Reinstall and keep data' ;;
-        *) apply_label="${operation^}" ;;
-    esac
-    choices=(ok "$apply_label")
-    case "$operation" in
-        install|reinstall|clean) choices+=(change 'Change site or user') ;;
-    esac
-    choose_menu '' back "${choices[@]}" back 'Back' || return "$guided_stop"
-    case "$menu_choice" in
-        change) return "$change_requested" ;;
-        back) return "$guided_stop" ;;
-    esac
-    require_cloud_stopped
-    if [[ -z "${lock_fd:-}" ]]; then
-        mkdir -m 755 -- "$site" || fail "Could not create the planned site directory: $site"
-        lock_site
-    fi
-    apply_plan
-}
-
-site_state() {
-    local site=$1 node_binary=''
-    set_site_paths
-    if ! exists "$site"; then
-        printf '%s\n' empty
-    elif [[ ! -d "$site" || ! -O "$site" || ! -r "$site" || ! -x "$site" ]]; then
-        printf '%s\n' unavailable
-    elif exists "$work"; then
-        printf '%s\n' pending
-    elif [[ -L "$app" || -L "$data" ]]; then
-        printf '%s\n' unavailable
-    elif ! exists "$app/.dots-cloud-release"; then
-        printf '%s\n' empty
-    else
-        read_installed_version "$app"
-        if [[ ! -d "$app" || ! -O "$app" || ! -f "$app/src/main.cjs" ||
-            ! -f "$database" || ! -O "$database" || -L "$database" ]]; then
-            printf '%s\n' incomplete "$installed_version"
-            return
-        fi
-        if node_binary=$(type -P node); then
-            node_binary=$(realpath -e -- "$node_binary") || node_binary=''
-        fi
-        printf '%s\n' installed "$installed_version" "$node_binary"
-    fi
-}
-
-service_node() {
-    local site=$1 node_binary
-    [[ ! -e "$site/.dots-cloud-install" && ! -L "$site/.dots-cloud-install" ]] ||
-        fail 'Run sh dots-cloud.sh recover to finish the interrupted operation before configuring autostart.'
-    [[ -d "$site/app" && -O "$site/app" && ! -L "$site/app" &&
-        -f "$site/app/.dots-cloud-release" && -f "$site/app/src/main.cjs" &&
-        -f "$site/data/cloud.sqlite" && -O "$site/data/cloud.sqlite" && ! -L "$site/data/cloud.sqlite" ]] ||
-        fail "No Dots Cloud installation owned by this account was found in $site."
-    node_binary=$(type -P node) || fail 'Node.js must be available to the Cloud account.'
-    realpath -e -- "$node_binary"
-}
-
-unit_argument() {
-    local value=$1
-    value=${value//\\/\\\\}
-    value=${value//\"/\\\"}
-    value=${value//%/%%}
-    printf '"%s"' "$value"
-}
-
-make_unit() {
-    local site=$1 node_binary=$2
-    printf '%s\n' '[Unit]' 'Description=Dots Cloud' 'Wants=network-online.target' 'After=network-online.target' \
-        '' '[Service]' 'Type=notify' 'NotifyAccess=all' "User=$account_uid" 'Restart=on-failure'
-    printf 'WorkingDirectory=%s/app\n' "${site//%/%%}"
-    printf 'ExecStart=%s %s start %s\n' "$(unit_argument ":$node_binary")" \
-        "$(unit_argument "$site/app/src/main.cjs")" "$(unit_argument "$site/data/cloud.sqlite")"
-    printf '%s\n' '' '[Install]' 'WantedBy=multi-user.target'
-}
-
-unit_matches() {
-    [[ -f "$unit_path" && -r "$unit_path" && ! -L "$unit_path" ]] &&
-        [[ "$(stat -c '%u' -- "$unit_path")" = 0 && "$(< "$unit_path")" = "$1" ]]
-}
-
-unit_loaded() {
-    local drop_ins
-    [[ "$(systemctl show --property=FragmentPath --value "$service_name")" = "$unit_path" &&
-        "$(systemctl show --property=User --value "$service_name")" = "$account_uid" ]] &&
-        drop_ins=$(systemctl show --property=DropInPaths --value "$service_name") && [[ -z "$drop_ins" ]]
-}
-
-service_ready() {
-    [[ "$(systemctl is-enabled "$service_name")" = enabled ]] &&
-        systemctl is-active --quiet "$service_name"
-}
-
-enable_service() (
-    local definition=$1
-    if ! unit_matches "$definition"; then
-        umask 022
-        unit_tmp=$(mktemp -d -- /tmp/dots-cloud-service.XXXXXXXX) || return
-        trap 'rm -rf -- "$unit_tmp"' EXIT
-        printf '%s\n' "$definition" > "$unit_tmp/$service_name" || return
-        chmod 644 -- "$unit_tmp/$service_name" || return
-        cp -nT -- "$unit_tmp/$service_name" "$unit_path" || return
-        unit_matches "$definition" || fail "Could not verify the service file at $unit_path."
-    fi
-
-    systemctl daemon-reload || return
-    unit_loaded || fail "systemd did not load $unit_path with the selected Cloud user."
-    systemctl enable --now "$service_name" || return
-    service_ready || fail "Cloud has not reached the active state with persistent autostart. Check $service_name."
-)
-
-hosting_autostart() {
-    printf 'In your hosting process manager, enable start on boot as %s and run:\n' "$account"
-    printf '  %q %q start %q\n' "$2" "$1/app/src/main.cjs" "$1/data/cloud.sqlite"
-    printf '%s\n' 'Open /panel through your HTTPS site after Cloud starts.'
-}
-
-show_service_command() {
-    if [[ "$manager" = "$site/dots-cloud.sh" && "$(pwd -P)" = "$site" ]]; then
-        printf '\nAutostart: run sh ./dots-cloud.sh service here as administrator.\n'
-    elif [[ "$site" = "$manager_dir" ]]; then
-        printf '\nAutostart: run as administrator\n  sh %q service\n' "$manager"
-    else
-        printf '\nAutostart: run as administrator\n  sh %q service %q\n' "$manager" "$site"
-    fi
-}
-
-choose_settings() {
-    local directory=$site user=$account uid canonical answer issue=''
-    while true; do
-        screen_title 'Installation target'
-        if [[ -n "$issue" ]]; then
-            printf '%s\n\n' "$issue"
-        fi
-        printf 'Site [%s]: ' "$directory"
-        IFS= read -r answer || return 1
-        directory=${answer:-$directory}
-        printf 'Run as [%s]: ' "$user"
-        IFS= read -r answer || return 1
-        user=${answer:-$user}
-
-        if ! uid=$(id -u -- "$user" 2>/dev/null) || [[ "$uid" = 0 ]]; then
-            issue='Choose an existing non-root user.'
-            user=$account
-            continue
-        fi
-        if [[ "$uid" = "$EUID" ]]; then
-            canonical=$(realpath -m -- "$directory") || return
-        elif command -v sudo >/dev/null; then
-            canonical=$(sudo -H -u "#$uid" -- realpath -m -- "$directory") || return
-        else
-            printf 'Run this script from a session of %s to use that account.\n' "$user" >&2
-            return 1
-        fi
-        check_site_directory "$directory"
-        check_site_directory "$canonical"
-        account=$(id -nu -- "$uid") || return
-        account_uid=$uid
-        site=$canonical
-        return 0
-    done
-}
-
-refresh_site_state() {
-    local output
-    local -a state
-    site_installation=unavailable
-    site_version=''
-    site_node=''
-    if [[ "$account_uid" = "$EUID" ]]; then
-        output=$("$BASH" "$manager" --site-state "$site") || return 0
-    else
-        output=$(sudo -n -H -u "#$account_uid" -- "$BASH" "$manager" --site-state "$site") || return 0
-    fi
-    mapfile -t state <<< "$output"
-    site_installation=${state[0]}
-    site_version=${state[1]:-}
-    site_node=${state[2]:-}
-}
-
-refresh_service_state() {
-    local properties line load_state=''
-    service_kind=unavailable
-    service_status='systemd unavailable'
-    service_active=''
-    service_autostart=''
-    if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null; then
-        return 0
-    fi
-    if ! properties=$(systemctl show --property=LoadState,ActiveState,UnitFileState "$service_name") &&
-        [[ "$properties" != *'LoadState=not-found'* ]]; then
-        return 0
-    fi
-    while IFS= read -r line; do
-        case "$line" in
-            LoadState=*) load_state=${line#*=} ;;
-            ActiveState=*) service_active=${line#*=} ;;
-            UnitFileState=*) service_autostart=${line#*=} ;;
-        esac
-    done <<< "$properties"
-    if [[ "$load_state" = not-found ]] && ! exists "$unit_path"; then
-        service_kind=missing
-        service_status='Not registered'
-    elif [[ -n "$site_node" ]] && unit_matches "$(make_unit "$site" "$site_node")"; then
-        service_kind=owned
-        if [[ "$load_state" = loaded ]]; then
-            service_status="${service_active:-unknown} (autostart: ${service_autostart:-unknown})"
-        else
-            service_status="$load_state (autostart setup incomplete)"
-        fi
-    else
-        service_kind=other
-        service_status='Existing unit for a different configuration'
-    fi
-}
-
-change_service_state() {
-    local operation=$1 definition
-    definition=$(make_unit "$site" "$site_node")
-    if ! unit_matches "$definition" || ! unit_loaded; then
-        printf 'The loaded %s does not match the selected Cloud installation.\n' "$service_name" >&2
-        return 2
-    fi
-    systemctl "$operation" "$service_name"
+manage_service() {
+	local action=$1 attempt
+	service_state
+	if (( EUID != 0 )) || ! service_exists; then
+		problem "Cannot manage $unit in this directory."
+		return 1
+	fi
+	if [[ $action == start ]]; then
+		port_available "$configured" >/dev/null || return 1
+	fi
+	systemctl "$@" -- "$unit" || return 1
+	if [[ $action == start || $action == restart || ${2:-} == --now ]]; then
+		for attempt in {1..10}; do
+			service_state
+			check_cloud || return 1
+			[[ $service == active && $cloud == Running ]] && return 0
+			[[ $service == failed || $cloud != Stopped ]] && break
+			sleep 0.3
+		done
+		problem 'Could not confirm startup. Check Status and Logs.'
+		return 1
+	fi
+	return 0
 }
 
 service_menu() {
-    local definition
-    local -a choices
-    site_node=$(run_as_account "$BASH" "$manager" --service-node "$site")
-    [[ "$site_node" = /* && "$site_node" != *[[:cntrl:]]* ]] ||
-        fail 'The Cloud account needs a valid path to Node.js.'
-    definition=$(make_unit "$site" "$site_node")
-    while true; do
-        refresh_service_state
-        screen_title 'Dots Cloud service'
-        printf '%-16s%s\n' 'Site' "$site" 'Run as' "$account" 'Service' "$service_name" 'State' "$service_status"
-        choices=()
-        case "$service_kind" in
-            missing)
-                printf '%-16s%s\n' 'Unit file' "$unit_path"
-                choices+=(enable 'Create service and start Cloud')
-                ;;
-            owned)
-                if [[ "$service_autostart" != enabled ]]; then
-                    choices+=(enable 'Enable autostart and start Cloud')
-                fi
-                case "$service_active" in
-                    active|activating|reloading|refreshing) choices+=(stop 'Stop Cloud') ;;
-                    inactive|failed) choices+=(start 'Start Cloud') ;;
-                esac
-                ;;
-        esac
-        choose_menu '' back "${choices[@]}" hosting 'Show hosting startup command' back 'Back' || return 0
-        case "$menu_choice" in
-            enable) enable_service "$definition" || wait_for_menu ;;
-            start|stop) change_service_state "$menu_choice" || wait_for_menu ;;
-            hosting) hosting_autostart "$site" "$site_node"; wait_for_menu ;;
-            back) return 0 ;;
-        esac
-    done
+	service_state
+	screen 'System service'
+	field 'Unit' "$unit_file"
+	field 'Run as' "$owner"
+	if ! service_exists; then
+		problem 'No matching service for this directory.'
+		return 1
+	fi
+	field 'State' "$service"
+	field 'Autostart' "$autostart"
+	if [[ $autostart == enabled ]]; then
+		menu disable 'Disable autostart' back Back
+	else
+		menu enable 'Enable autostart' back Back
+	fi
+	[[ $choice == back ]] || manage_service "$choice"
 }
 
-manage_cloud() {
-    local -a choices
-    while true; do
-        refresh_site_state
-        if [[ "$site_installation" != installed ]]; then
-            return 0
-        fi
-        refresh_service_state
-        screen_title 'Manage Cloud'
-        printf '%-16s%s\n' 'Site' "$site" 'Installed' "$site_version" 'Service' "$service_status"
-        choices=(status 'Show status')
-        if [[ -n "$site_node" ]]; then
-            case "$service_kind" in
-                missing|owned) choices+=(service 'Manage system service') ;;
-                *) choices+=(hosting 'Show hosting startup command') ;;
-            esac
-            if [[ "$service_kind" != owned || "$service_active" = active ]]; then
-                choices+=(restart:telegram:listener 'Restart Telegram listener' restart:tunnel 'Restart tunnel'
-                    stop:stream 'Stop Twitch viewing')
-            fi
-        fi
-        choose_menu '' back "${choices[@]}" back 'Back' || return 0
-        case "$menu_choice" in
-            back) return 0 ;;
-            service) show_service_command ;;
-            hosting) hosting_autostart "$site" "$site_node" ;;
-            status)
-                if [[ -z "$site_node" ]]; then
-                    printf '%s\n' 'Node.js is unavailable for the Cloud account.'
-                elif [[ "$service_kind" != owned || "$service_active" = active ]]; then
-                    run_as_account "$site_node" "$site/app/src/main.cjs" status "$site/data/cloud.sqlite" || true
-                else
-                    printf '%s\n' "$service_status"
-                fi
-                ;;
-            *)
-                run_as_account "$site_node" "$site/app/src/main.cjs" "$menu_choice" "$site/data/cloud.sqlite" || true
-                ;;
-        esac
-        wait_for_menu
-    done
+prepare_app() (
+	tmp=$(as_owner mktemp -d "$directory/.dots-install-XXXXXXXX") || return
+	trap 'as_owner rm -rf -- "$tmp"' EXIT
+	as_owner mkdir -m 700 "$tmp/app" || return
+	(cd release && as_owner cp --parents -- "${files[@]}" "$tmp/app/") || return
+	as_owner npm install --prefix "$tmp/app" --cache "$tmp/npm" --omit=dev --ignore-scripts --no-audit --no-fund || return
+	as_owner mv -T -- "$tmp/app" app
+)
+
+check_requirements() {
+	local folder available
+	if ! as_owner test -w .; then
+		problem "$owner needs write access to $directory."
+		return 1
+	fi
+	for folder in data data/logs; do
+		[[ -e $folder || -L $folder ]] || continue
+		if [[ ! -d $folder || -L $folder || $(stat -c '%u %a' "$folder") != "$uid 700" ]]; then
+			problem "Use a private $folder/ directory owned by $owner (0700)."
+			return 1
+		fi
+	done
+	node_version=$(as_owner node --version) || return 1
+	if [[ -n $installed ]]; then
+		return 0
+	fi
+	if ! command -v npm >/dev/null; then
+		problem 'Install npm and run this menu again.'
+		return 1
+	fi
+	available=$(df -k --output=avail -- .) || return 1
+	free_mib=$(( ${available##*$'\n'} / 1024 ))
+}
+
+show_space() {
+	if (( free_mib >= 1024 )); then
+		field 'Free space' "$((free_mib/1024)) GiB"
+	else
+		field 'Free space' "$free_mib MiB"
+	fi
+	field 'Recommended' "$space MiB"
+	if (( free_mib < space )); then
+		printf '%sLow disk space. Installation may fail.%s\n' "$yellow" "$reset"
+	fi
+}
+
+save_port() {
+	local action=init
+	if [[ -n $configured ]]; then
+		action=set-port
+	fi
+	as_owner node app/src/main.cjs "$action" "$chosen_port" || return 1
+	configured=$chosen_port
+}
+
+install_cloud() {
+	local version=${installed:-$source_version} suggested=$configured chosen_port node_version free_mib action=Install
+	if [[ -n $installed ]]; then
+		action='Finish setup'
+	fi
+	check_requirements || return 1
+	if [[ -z $suggested ]]; then
+		suggested=$(port_available 0) || return 1
+	fi
+	while true; do
+		screen 'Set up Dots Cloud' "$version" ruled
+		field 'Directory' "$directory"
+		field 'Run as' "$owner"
+		printf '\n'
+		field 'Node.js' "$node_version"
+		if [[ -z $installed ]]; then
+			field 'npm' 'Available'
+			show_space
+		fi
+		ask_port "$suggested" || return 1
+		[[ -n $chosen_port ]] || return 0
+		screen 'Dots Cloud' "$version" ruled
+		field 'Directory' "$directory"
+		field 'Run as' "$owner"
+		field 'MCP' "http://127.0.0.1:$chosen_port/mcp"
+		printf '\n'
+		if [[ -z $installed ]]; then
+			field 'Install' 'release/ → app/'
+			show_space
+		else
+			field 'Keep' 'app/ (already installed)'
+		fi
+		if [[ -z $configured ]]; then
+			field 'Create' 'data/config.json'
+		elif [[ $configured == "$chosen_port" ]]; then
+			field 'Keep settings' 'data/config.json'
+		else
+			field 'Change port' "data/config.json ($configured → $chosen_port)"
+		fi
+		field 'Logs' 'data/logs/'
+		divider
+		printf '\n%sApply these settings?%s\n' "$white" "$reset"
+		menu apply "$action" edit 'Change settings' cancel Cancel
+		[[ $choice != cancel ]] || return 0
+		suggested=$chosen_port
+		if [[ $choice == apply ]] && port_available "$chosen_port" >/dev/null; then
+			break
+		fi
+	done
+
+	screen 'Installing Dots Cloud' "$version"
+	if [[ -z $installed ]]; then
+		printf 'Installing files and dependencies as %s...\n' "$owner"
+		if ! prepare_app; then
+			problem 'Installation failed. Correct the error above and select Install again.'
+			return 1
+		fi
+		installed=$version
+	fi
+	if [[ $chosen_port != "$configured" ]]; then
+		if ! save_port; then
+			if [[ -e data/config.json ]]; then
+				problem 'Check data/config.json and reopen Settings to change the port.'
+			else
+				problem 'Application files are in app/. Choose Finish setup after fixing the error.'
+			fi
+			return 1
+		fi
+	elif [[ ! -d data/logs ]]; then
+		as_owner mkdir -m 700 data/logs || return 1
+	fi
+
+	service_state
+	if [[ $service == missing && $EUID == 0 ]]; then
+		create_service || return 1
+	fi
+	service_state
+	check_cloud || return 1
+	screen 'Dots Cloud installed' "$version"
+	show_status
+	if [[ $cloud == Stopped ]] && service_stopped; then
+		if ! service_exists; then
+			printf '\nChoose Run in terminal to start Cloud.\n'
+		elif (( EUID == 0 )); then
+			printf '\nChoose Start to run the service.\n'
+		fi
+	fi
+	if [[ $service == missing && $EUID != 0 ]]; then
+		printf 'An administrator can set up automatic startup from this menu.\n'
+	fi
+	pause
+}
+
+change_port() {
+	local chosen_port suggested=$configured
+	screen 'Cloud settings' '' ruled
+	field 'Directory' "$directory"
+	field 'Current port' "$configured"
+	if [[ $cloud == 'Port in use' ]]; then
+		suggested=$(port_available 0) || return 1
+	fi
+	ask_port "$suggested" || return 1
+	[[ -n $chosen_port && $chosen_port != "$configured" ]] || return 0
+	printf '\n%sSave MCP port %s?%s\n' "$white" "$chosen_port" "$reset"
+	menu save Save cancel Cancel
+	[[ $choice == save ]] || return 0
+	service_state
+	check_cloud || return 1
+	if ! service_stopped || [[ $cloud == Running ]]; then
+		problem 'Stop Cloud before changing the port.'
+		return 1
+	fi
+	port_available "$chosen_port" >/dev/null || return 1
+	save_port || return 1
+	pause
+}
+
+show_logs() {
+	screen 'Cloud logs'
+	field 'Directory' "$directory/data/logs/"
+	if [[ -L data || -L data/logs ]]; then
+		problem 'Expected local log files in data/logs/.'
+		return 1
+	fi
+	local -a days=(data/logs/????-??-??.jsonl)
+	local file=${days[-1]}
+	if [[ -L $file ]]; then
+		problem 'Expected a regular log file.'
+		return 1
+	elif [[ ! -f $file ]]; then
+		printf '\nNo log entries yet.\n'
+	else
+		field 'Latest log' "${file##*/} (UTC)"
+		printf '\n'
+		as_owner tail -n 30 -- "$file" | as_owner node -e '
+			let rows = require("node:fs").readFileSync(0, "utf8").trim().split("\n");
+			for (let row of rows) {
+				if (!row) {
+					continue;
+				}
+				try {
+					let {at, level, source, operation, message, error} = JSON.parse(row),
+						detail = message ?? error?.message ?? "";
+					console.log(at.slice(11, 19), level.padEnd(6), source, operation, JSON.stringify(detail).slice(1, -1));
+				} catch (error) {
+					console.error(error.message, JSON.stringify(row));
+				}
+			}
+		' || return 1
+	fi
+	pause
+}
+
+read_installation() {
+	installed=
+	configured=
+	cloud=
+	source_version=
+	source_label='Not checked'
+	source_color=$yellow
+	issue=$account_error
+	node_available=false
+	service_state
+	[[ -z $issue ]] || return 0
+	if ! node_ready; then
+		issue="Install Node.js 24.5 or later for $owner."
+		return 0
+	fi
+	node_available=true
+	source_label='Not downloaded'
+	if [[ -e release || -L release ]]; then
+		if has_release_files release && source_version=$(release_version release); then
+			source_label=$source_version
+			source_color=$green
+		else
+			source_label='Incomplete or incompatible'
+		fi
+	fi
+	if [[ -e app || -L app ]]; then
+		if ! has_release_files app || ! installed=$(release_version app); then
+			issue='Check app/. Its files are incomplete or belong to another version.'
+			return 0
+		fi
+	fi
+	if [[ -L data || ( -e data && ! -d data ) || -L data/config.json ]]; then
+		issue='Use a private data/ directory and a regular data/config.json file.'
+	elif [[ -e data/config.json ]]; then
+		if [[ ! -f data/config.json ]] || ! configured=$(as_owner node -e '
+			try {
+				let {port} = require("./data/config.json");
+				if (Number.isInteger(port)) {
+					console.log(port);
+				}
+			} catch (error) {
+				console.error(error.message);
+				process.exitCode = 1;
+			}
+		') || ! valid_port "$configured"; then
+			configured=
+			issue='Check the port in data/config.json.'
+		elif [[ -n $installed ]]; then
+			check_cloud
+		fi
+	fi
 }
 
 main_menu() {
-    local release_status missing installation_status default
-    local -a choices
-    while true; do
-        refresh_site_state
-        refresh_service_state
-        choices=(download 'Download release')
-        default=download
-        if exists "$download_work"; then
-            release_status='Interrupted download. Choose Download release to recover.'
-        elif ! exists "$local_release"; then
-            release_status='Missing'
-        elif missing=$(missing_release_file "$local_release"); then
-            release_status="Incomplete (missing $missing)"
-        else
-            release_status=$(release_version_label "$local_release")
-            case "$site_installation" in
-                empty|unavailable|incomplete)
-                    choices+=(install 'Install')
-                    default=install
-                    ;;
-                installed) choices+=(install 'Install' update 'Update') ;;
-            esac
-        fi
-        case "$site_installation" in
-            empty) installation_status='Not installed' ;;
-            installed)
-                installation_status=$site_version
-                choices+=(manage 'Manage Cloud')
-                default=manage
-                ;;
-            incomplete) installation_status="$site_version (incomplete installation)" ;;
-            pending)
-                installation_status='Interrupted operation'
-                choices+=(recover 'Recover')
-                default=recover
-                ;;
-            *) installation_status='Unavailable for the selected user' ;;
-        esac
-        screen_title 'Dots Cloud'
-        printf '%-16s%s\n' 'Site' "$site" 'Run as' "$account" 'Installed' "$installation_status" \
-            'Local release' "$release_status" 'Service' "$service_status"
-        choose_menu '' "$default" "${choices[@]}" quit 'Exit' || return 0
-        case "$menu_choice" in
-            quit) return 0 ;;
-            download) "$BASH" "$manager" --download "$site" || wait_for_menu ;;
-            manage) manage_cloud ;;
-            install|update|recover) run_site_operation "$menu_choice" 1 || wait_for_menu ;;
-        esac
-    done
+	local -a options=()
+	screen 'Dots Cloud'
+	read_installation
+	show_status
+	if [[ -n $issue ]]; then
+		printf '\n%s%s%s\n' "$yellow" "$issue" "$reset"
+		if service_exists; then
+			options+=(status Status)
+		fi
+	elif [[ -z $installed ]]; then
+		if [[ -n $source_version ]]; then
+			options+=(install 'Install Dots Cloud')
+		else
+			printf '\nDownload a release or upload the files to release/.\n'
+		fi
+	elif [[ -z $configured ]]; then
+		printf '\nApplication files are installed. Finish setup to select the MCP port.\n'
+		options+=(install 'Finish setup')
+	else
+		options+=(status Status)
+		if service_stopped && [[ $cloud != Running ]]; then
+			if [[ $cloud == 'Port in use' ]]; then
+				printf '\nChoose another MCP port in Settings.\n'
+			elif [[ $cloud == Stopped ]] && ! service_exists; then
+				options+=(run 'Run in terminal')
+			elif [[ $cloud == Stopped && $EUID == 0 ]]; then
+				options+=(start Start)
+			fi
+			options+=(settings Settings)
+		fi
+		if (( EUID == 0 )); then
+			if [[ $service == active ]]; then
+				options+=(restart Restart)
+			fi
+			if [[ $service == missing && $cloud == Stopped ]]; then
+				options+=(create 'Create and start service')
+			elif service_exists; then
+				options+=(service Service)
+			fi
+		elif [[ $service != unavailable && $service != conflict ]]; then
+			printf '\nOpen this menu as administrator to manage the service.\n'
+		fi
+		if [[ $cloud == Running ]] && service_stopped; then
+			printf '\nPress Ctrl+C in the original terminal to stop Cloud.\n'
+		fi
+	fi
+
+	if (( EUID == 0 )) && ! service_stopped; then
+		options+=(stop Stop)
+	fi
+	if $node_available && [[ -d data/logs || -n $installed ]]; then
+		options+=(logs Logs)
+	fi
+	$node_available && options+=(download 'Download release')
+	menu "${options[@]}" exit Exit
 }
 
-run_site_operation() {
-    local operation=$1 menu=${2:-0} result
-    if [[ "$operation" = install && "$site_installation" = unavailable ]]; then
-        choose_settings || return 0
-    fi
-    while true; do
-        if run_as_account "$BASH" "$manager" --review "$operation" "$site" "$local_release"; then
-            case "$operation" in
-                install|update) show_service_command ;;
-            esac
-            if (( menu )); then
-                wait_for_menu
-            fi
-            return
-        else
-            result=$?
-        fi
-        case "$result" in
-            "$change_requested") choose_settings || return 0 ;;
-            "$guided_stop") return 0 ;;
-            *) return "$result" ;;
-        esac
-    done
-}
-
-usage() {
-    printf '%s\n' 'Usage: sh dots-cloud.sh [site-directory]' \
-        '       sh dots-cloud.sh remove|recover [site-directory]' \
-        '       sh dots-cloud.sh service [site-directory]  (administrator)'
-}
-
-main() {
-    local tool directory mode=guided
-    if [[ "${1:-}" = --help || "${1:-}" = -h ]]; then
-        usage
-        return
-    fi
-    if (( EUID == 0 )) && [[ "${1:-}" != service ]]; then
-        fail 'Run installation as the site user. For systemd, use sh dots-cloud.sh service as administrator.'
-    fi
-    [[ "$(uname -s)" = Linux && "$(uname -m)" = x86_64 ]] || fail 'Dots Cloud setup requires Linux x86_64.'
-    for tool in realpath stat flock; do
-        command -v "$tool" >/dev/null || fail "Required by Dots Cloud setup: $tool"
-    done
-
-    manager=$(realpath -e -- "$0")
-    manager_dir=${manager%/*}
-    local_release=$manager_dir/release
-    download_work=$manager_dir/.dots-cloud-download
-    case "${1:-}" in
-        --review)
-            [[ "$#" = 4 ]] || fail 'Invalid review arguments.'
-            review_operation "$2" "$3" "$4"
-            return
-            ;;
-        --service-node)
-            [[ "$#" = 2 ]] || fail 'Invalid service arguments.'
-            service_node "$2"
-            return
-            ;;
-        --site-state)
-            [[ "$#" = 2 ]] || fail 'Invalid site state arguments.'
-            site_state "$2"
-            return
-            ;;
-        --download)
-            [[ "$#" = 2 ]] || fail 'Invalid download arguments.'
-            download_release "$2"
-            return
-            ;;
-        remove|recover|service)
-            mode=$1
-            shift
-            ;;
-        -*)
-            usage >&2
-            return 2
-            ;;
-    esac
-    if (( $# > 1 )); then
-        usage >&2
-        return 2
-    fi
-    directory=${1:-$manager_dir}
-    check_site_directory "$directory"
-    site=$(realpath -m -- "$directory")
-    check_site_directory "$site"
-    account=$(id -un)
-    account_uid=$EUID
-    case "$mode" in
-        guided) main_menu ;;
-        service)
-            if (( EUID != 0 )); then
-                show_service_command
-                return
-            fi
-            [[ -d "$site" ]] || fail "Site directory not found: $site"
-            account_uid=$(stat -c '%u' -- "$site")
-            [[ "$account_uid" != 0 ]] || fail "The site needs a non-root owner: $site"
-            account=$(id -nu -- "$account_uid")
-            command -v runuser >/dev/null || fail 'runuser is required to check the Cloud account.'
-            service_menu
-            ;;
-        remove|recover)
-            choose_settings || return 0
-            run_site_operation "$mode"
-            ;;
-    esac
-}
-
-main "$@"
+while true; do
+	main_menu
+	case "$choice" in
+		download) download_release ;;
+		install) install_cloud ;;
+		status) status_details ;;
+		settings) change_port ;;
+		create) create_service ;;
+		service) service_menu ;;
+		start|stop|restart) manage_service "$choice" ;;
+		logs) show_logs ;;
+		run)
+			screen 'Dots Cloud' "$installed"
+			printf 'Press Ctrl+C to stop Cloud.\n\n'
+			as_owner node app/src/main.cjs start
+			;;
+		exit) exit 0 ;;
+	esac || pause
+done

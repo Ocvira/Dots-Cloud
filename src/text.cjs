@@ -1,17 +1,5 @@
-const fs = require('node:fs'),
-	path = require('node:path');
+const messages = require('../en.json');
 
-exports.text = (key, values = {}) => {
-	let language = JSON.parse(fs.readFileSync(path.join(__dirname, '../en.json'), 'utf8')),
-		result = language[key];
+exports.text = (key, values = {}) => messages[key].replace(/\{(\w+)}/g, (match, name) => values[name] ?? match);
 
-	if (typeof result !== 'string') {
-		throw new Error('Missing translation: ' + key);
-	}
-	for (let [name, value] of Object.entries(values)) {
-		result = result.replaceAll('{' + name + '}', String(value));
-	}
-	return result;
-};
-
-exports.failure = (key, values = {}, status = 400) => Object.assign(new Error(exports.text(key, values)), {status});
+exports.failure = (key, values) => new Error(exports.text(key, values));

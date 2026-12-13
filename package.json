@@ -1,33 +1,20 @@
 {
 	"name": "dots-cloud",
-	"version": "1.0.0",
+	"version": "1.1.0-dev",
 	"private": true,
-	"type": "module",
+	"license": "MIT",
 	"engines": {
 		"node": ">=24.5.0"
 	},
 	"scripts": {
-		"start": "node src/main.cjs start",
-		"status": "node src/main.cjs status",
-		"setup-code": "node src/main.cjs setup-code"
+		"cloud": "node src/main.cjs",
+		"start": "node src/main.cjs start"
 	},
 	"dependencies": {
-		"@lottiefiles/dotlottie-web": "0.81.0",
 		"@modelcontextprotocol/node": "2.1.2",
-		"@modelcontextprotocol/server": "2.4.0",
-		"@napi-rs/canvas": "1.0.13",
-		"express": "5.3.0",
-		"ffmpeg-static": "5.3.0",
-		"google-auth-library": "10.9.1",
-		"https-proxy-agent": "7.0.6",
-		"pdfjs-dist": "6.4.299",
-		"sherpa-onnx-node": "2.0.3",
-		"ws": "8.23.1",
-		"zod": "4.6.7"
+		"@modelcontextprotocol/server": "2.4.0"
 	},
 	"devDependencies": {
-		"@types/express": "^5.0.6",
-		"@types/node": "^24.19.2",
-		"@types/ws": "^8.18.2"
+		"@types/node": "24.19.4"
 	}
 }
